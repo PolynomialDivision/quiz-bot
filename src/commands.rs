@@ -2,7 +2,7 @@ use anyhow::Result;
 use chrono::Timelike as _;
 use chrono_tz::Tz;
 use matrix_sdk::ruma::OwnedUserId;
-use mxbot_common::matrix_sdk;
+use mxbot_common::{format::Text, matrix_sdk};
 use tracing::error;
 
 use crate::{
@@ -12,15 +12,32 @@ use crate::{
     triviaqa, BotContext,
 };
 
-pub async fn handle(ctx: &BotContext, sender: &OwnedUserId, body: &str) -> Result<Option<String>> {
+/// The answer to a command: the bot's own markup, with what a person typed or a question
+/// source said as text. Raw MXIDs in it become pills (the caller labels them).
+pub async fn handle(ctx: &BotContext, sender: &OwnedUserId, body: &str) -> Result<Option<Text>> {
     let cmd = body.split_whitespace().next().unwrap_or("").to_lowercase();
-
     match cmd.as_str() {
-        "!startquiz" => cmd_startquiz(ctx, sender, body).await,
         "!triviaqa" => cmd_triviaqa(ctx, sender, body).await,
+        "!prefetch" => cmd_prefetch(ctx, sender).await,
+        _ => Ok(bot_reply(ctx, sender, body, &cmd).await?.map(bot_text)),
+    }
+}
+
+/// A reply made only of the bot's words and values it formed (counts, times, raw MXIDs).
+fn bot_text(reply: String) -> Text {
+    Text::new().trusted_markup(reply)
+}
+
+async fn bot_reply(
+    ctx: &BotContext,
+    sender: &OwnedUserId,
+    body: &str,
+    cmd: &str,
+) -> Result<Option<String>> {
+    match cmd {
+        "!startquiz" => cmd_startquiz(ctx, sender, body).await,
         "!schedulequiz" => cmd_schedulequiz(ctx, sender, body).await,
         "!cancelquiz" => cmd_cancelquiz(ctx, sender, body).await,
-        "!prefetch" => cmd_prefetch(ctx, sender).await,
         "!resetstats" => cmd_resetstats(ctx, sender, body).await,
         "!scores" | "!leaderboard" => cmd_scores(ctx).await,
         "!mystats" => cmd_mystats(ctx, sender).await,
@@ -87,13 +104,59 @@ async fn cmd_startquiz(
 // preview of a ready question with its category/difficulty/answers, a manual
 // classification run, and rejecting a bad question.
 
-async fn cmd_triviaqa(
-    ctx: &BotContext,
-    sender: &OwnedUserId,
-    body: &str,
-) -> Result<Option<String>> {
+async fn cmd_triviaqa(ctx: &BotContext, sender: &OwnedUserId, body: &str) -> Result<Option<Text>> {
     require_admin(ctx, sender)?;
     let args: Vec<&str> = body.split_whitespace().skip(1).collect();
+    if args.first().map(|a| a.to_ascii_lowercase()).as_deref() == Some("sample") {
+        return triviaqa_sample(ctx, &args).await;
+    }
+    Ok(cmd_triviaqa_admin(ctx, &args).await?.map(bot_text))
+}
+
+/// `!triviaqa sample [group]`: a ready question with its answers, as the source has them.
+async fn triviaqa_sample(ctx: &BotContext, args: &[&str]) -> Result<Option<Text>> {
+    let group = (args.len() > 1).then(|| args[1..].join(" "));
+    let group = match group {
+        Some(name) => match fetcher::CATEGORY_GROUPS
+            .iter()
+            .find(|(g, _)| fetcher::normalise(g) == fetcher::normalise(&name))
+        {
+            Some((g, _)) => Some(*g),
+            None => {
+                let text = Text::new()
+                    .markup("🤔 Unknown category «")
+                    .push(name)
+                    .markup("».");
+                return Ok(Some(text));
+            }
+        },
+        None => None,
+    };
+    match triviaqa::preview(ctx, group).await? {
+        None => Ok(Some(Text::new().markup(
+            "⏳ No ready TriviaQA question yet.\n💡 Try !triviaqa classify.",
+        ))),
+        Some((id, q)) => {
+            let mut text = Text::new()
+                .push(format!(
+                    "🔎 TriviaQA #{id} · {} · {}",
+                    q.category, q.difficulty
+                ))
+                .line()
+                .push(q.question.clone())
+                .line()
+                .push(format!("✅ {}", q.correct_answer));
+            for a in &q.incorrect_answers {
+                text = text.line().push(format!("❌ {a}"));
+            }
+            Ok(Some(
+                text.line().push(format!("👎 Bad? !triviaqa reject {id}")),
+            ))
+        }
+    }
+}
+
+async fn cmd_triviaqa_admin(ctx: &BotContext, args: &[&str]) -> Result<Option<String>> {
     let usage = "💡 Usage: !triviaqa [status] | sample [group] | classify [n] | reject <id>";
     match args.first().map(|a| a.to_ascii_lowercase()).as_deref() {
         None | Some("status") => {
@@ -144,34 +207,6 @@ async fn cmd_triviaqa(
             );
             Ok(Some(lines.join("\n")))
         }
-        Some("sample") => {
-            let group = (args.len() > 1).then(|| args[1..].join(" "));
-            let group = match group {
-                Some(name) => match fetcher::CATEGORY_GROUPS
-                    .iter()
-                    .find(|(g, _)| fetcher::normalise(g) == fetcher::normalise(&name))
-                {
-                    Some((g, _)) => Some(*g),
-                    None => return Ok(Some(format!("🤔 Unknown category «{name}»."))),
-                },
-                None => None,
-            };
-            match triviaqa::preview(ctx, group).await? {
-                None => Ok(Some(
-                    "⏳ No ready TriviaQA question yet.\n💡 Try !triviaqa classify.".to_owned(),
-                )),
-                Some((id, q)) => {
-                    let mut lines = vec![
-                        format!("🔎 TriviaQA #{id} · {} · {}", q.category, q.difficulty),
-                        q.question.clone(),
-                        format!("✅ {}", q.correct_answer),
-                    ];
-                    lines.extend(q.incorrect_answers.iter().map(|a| format!("❌ {a}")));
-                    lines.push(format!("👎 Bad? !triviaqa reject {id}"));
-                    Ok(Some(lines.join("\n")))
-                }
-            }
-        }
         Some("classify") => {
             let n: usize = args
                 .get(1)
@@ -216,18 +251,22 @@ async fn cmd_triviaqa(
 
 // ── !prefetch ─────────────────────────────────────────────────────────────────
 
-async fn cmd_prefetch(ctx: &BotContext, sender: &OwnedUserId) -> Result<Option<String>> {
+async fn cmd_prefetch(ctx: &BotContext, sender: &OwnedUserId) -> Result<Option<Text>> {
     require_admin(ctx, sender)?;
 
     let cached_before = ctx.state.lock().await.cached_questions.len();
     match fetcher::prefetch(ctx).await {
         Ok(n) => {
             let total = ctx.state.lock().await.cached_questions.len();
-            Ok(Some(format!(
+            Ok(Some(bot_text(format!(
                 "✅ Fetched {n} questions from OpenTDB.\n🗃️ Cache: {cached_before} → {total}."
-            )))
+            ))))
         }
-        Err(e) => Ok(Some(format!("❌ Prefetch failed: {e}"))),
+        Err(e) => Ok(Some(
+            Text::new()
+                .markup("❌ Prefetch failed: ")
+                .push(e.to_string()),
+        )),
     }
 }
 

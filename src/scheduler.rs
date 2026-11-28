@@ -1,6 +1,6 @@
 use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
 use chrono_tz::Tz;
-use matrix_sdk::{ruma::OwnedTransactionId, Client};
+use matrix_sdk::Client;
 use mxbot_common::{matrix_sdk, supervise::Alive};
 use tracing::{error, info, warn};
 
@@ -254,13 +254,10 @@ async fn post_previous_month(
         let room = client
             .get_room(&ctx.room_id)
             .ok_or_else(|| anyhow::anyhow!("bot is not in leaderboard room"))?;
-        let txn_id: OwnedTransactionId = transaction_id.clone().into();
-        let event_id = mxbot_common::send::send_with_retry_txn(
-            &room,
-            crate::leaderboard::monthly_content(month, question_count, &entries),
-            &txn_id,
-        )
-        .await?;
+        // the claimed transaction ID, as it is: a repeat posts no second board
+        let key = mxbot_common::send::SendKey::stored(transaction_id.clone());
+        let board = crate::leaderboard::monthly_content(month, question_count, &entries);
+        let event_id = mxbot_common::send::post(&room, &board, &key).await?;
         ctx.db
             .complete_monthly_post(&period, event_id.as_str())
             .await?;

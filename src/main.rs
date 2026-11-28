@@ -3,8 +3,8 @@ use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
 use anyhow::Result;
 use mxbot_common::{
     admin::Dispatch,
+    format::Message,
     matrix_sdk::{
-        self,
         deserialized_responses::EncryptionInfo,
         ruma::{
             events::{
@@ -15,8 +15,7 @@ use mxbot_common::{
         },
         Client, Room, RoomState,
     },
-    send::send_with_retry,
-    send::{in_thread, thread_root},
+    send::{self, SendKey},
     settings::Settings,
     supervise::supervise_ticking,
     Bot,
@@ -33,6 +32,7 @@ mod format;
 mod groq;
 mod interrupted;
 mod leaderboard;
+mod outgoing;
 mod quiz;
 mod scheduler;
 mod state;
@@ -60,23 +60,15 @@ pub struct BotContext {
 /// to say. Command replies (leaderboards, speed stats, …) embed raw mxids
 /// for any player they mention: resolve them to display names via the same
 /// mention pipeline the round score uses.
-async fn command_reply(
-    ctx: &BotContext,
-    sender: &OwnedUserId,
-    body: &str,
-) -> Option<matrix_sdk::ruma::events::room::message::RoomMessageEventContent> {
+async fn command_reply(ctx: &BotContext, sender: &OwnedUserId, body: &str) -> Option<Message> {
     match commands::handle(ctx, sender, body).await {
         Ok(Some(reply)) => {
             let names = ctx.db.player_display_names().await.unwrap_or_default();
-            let mut content = format::mentionify_with_names(&reply, &names);
             // Name pills, but no notifications: someone asking for `!scores`
             // should not ping everyone on the board.
-            content.mentions = Some(matrix_sdk::ruma::events::Mentions::new());
-            Some(content)
+            Some(outgoing::command_reply(reply, &names))
         }
-        Err(e) if e.is::<mxbot_common::admin::NotAdmin>() => {
-            Some(format::mentionify("⛔ Only admins can do that."))
-        }
+        Err(e) if e.is::<mxbot_common::admin::NotAdmin>() => Some(outgoing::not_admin()),
         Ok(None) => None,
         Err(e) => {
             error!("Command error: {e}");
@@ -171,7 +163,7 @@ async fn main() -> Result<()> {
                         };
                         if let Some(reply) = command_reply(&ctx, &ev.sender, text.body.trim()).await
                         {
-                            send_with_retry(&room, reply).await.ok();
+                            send::post(&room, &reply, &SendKey::fresh()).await.ok();
                         }
                         return;
                     }
@@ -209,12 +201,9 @@ async fn main() -> Result<()> {
                 // Regular commands.
                 if let Some(reply) = command_reply(&ctx, &ev.sender, body).await {
                     if let Some(r) = client.get_room(&ctx.room_id) {
-                        send_with_retry(
-                            &r,
-                            in_thread(reply, thread_root(&ev), ev.event_id.clone()),
-                        )
-                        .await
-                        .ok();
+                        send::post(&r, &reply.answer_in_thread(&ev), &SendKey::fresh())
+                            .await
+                            .ok();
                     }
                 }
             }

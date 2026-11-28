@@ -1,10 +1,9 @@
-use mxbot_common::matrix_sdk;
 use std::collections::HashMap;
 
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Datelike, LocalResult, NaiveDate, TimeZone, Utc};
 use chrono_tz::Tz;
-use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+use mxbot_common::format::{Message, Text};
 
 use crate::{db::MonthlyLeaderboardEntry, format};
 
@@ -171,19 +170,26 @@ pub fn leaderboard_text(
     lines.join("\n")
 }
 
+/// The monthly leaderboard: everyone on it is named with a pill and notified, as before.
 pub fn monthly_content(
     month: YearMonth,
     question_count: i64,
     entries: &[MonthlyLeaderboardEntry],
-) -> RoomMessageEventContent {
+) -> Message {
     let plain = leaderboard_text(month.month_name(), question_count, entries);
-    format::mentionify_with_names(&plain, &mention_names(entries))
+    Message::text(
+        Text::new()
+            .trusted_markup(plain)
+            .names(&mention_names(entries)),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use chrono::NaiveDate;
-    use matrix_sdk::ruma::events::room::message::MessageType;
+    use mxbot_common::matrix_sdk::ruma::events::room::message::{
+        MessageType, RoomMessageEventContent,
+    };
 
     use super::*;
 
@@ -213,12 +219,22 @@ mod tests {
         }
     }
 
-    /// Extract (plain_body, Option<html_body>) from a RoomMessageEventContent.
+    /// Extract (plain_body, Option<html_body>) from a content.
     fn bodies(c: &RoomMessageEventContent) -> (String, Option<String>) {
         match &c.msgtype {
             MessageType::Text(t) => (t.body.clone(), t.formatted.as_ref().map(|f| f.body.clone())),
             _ => panic!("unexpected msgtype"),
         }
+    }
+
+    /// [`bodies`] of what a [`Message`] sends.
+    fn message_bodies(m: &Message) -> (String, Option<String>) {
+        let json = m.to_json(None);
+        assert_eq!(json["msgtype"], "m.text");
+        (
+            json["body"].as_str().unwrap().to_owned(),
+            json["formatted_body"].as_str().map(str::to_owned),
+        )
     }
 
     #[test]
@@ -288,7 +304,7 @@ mod tests {
             42,
             &[entry("Alice", 30, 40), entry("Bob", 12, 20)],
         );
-        let (plain, html) = bodies(&content);
+        let (plain, html) = message_bodies(&content);
         let html = html.expect("should have HTML body");
 
         // Plain body reads exactly as before: mentionify replaces each
@@ -317,7 +333,7 @@ mod tests {
             5,
             &[entry_without_display_name("mysterious", 3, 5)],
         );
-        let (plain, html) = bodies(&content);
+        let (plain, html) = message_bodies(&content);
         let html = html.expect("should have HTML body");
         assert!(plain.contains("mysterious"));
         assert!(html.contains(r#"href="https://matrix.to/#/@mysterious:example.org""#));
@@ -330,7 +346,7 @@ mod tests {
         // `leaderboard_text` + a names map, fed into the same
         // `mentionify_with_names` helper the round score uses.
         let entries = [entry("Yakari", 98, 130)];
-        let content = format::mentionify_with_names(
+        let content = mxbot_common::format::mentionify_with_names(
             &leaderboard_text("All-time", 653, &entries),
             &mention_names(&entries),
         );
@@ -366,7 +382,7 @@ mod tests {
             12,
             &[messy],
         );
-        let (plain, html) = bodies(&content);
+        let (plain, html) = message_bodies(&content);
         let html = html.expect("should have HTML body");
         assert!(plain.contains("<Alice & Co> Admin"));
         assert!(html.contains("&lt;Alice &amp; Co&gt; Admin"));

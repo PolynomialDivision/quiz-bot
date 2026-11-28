@@ -1,22 +1,15 @@
 use mxbot_common::matrix_sdk;
 use mxbot_common::media;
-use mxbot_common::send::{send_with_retry, send_with_retry_txn};
+use mxbot_common::send::{self, SendKey};
 use std::{collections::HashMap, sync::Arc};
 
 use anyhow::Context;
 use chrono_tz::Tz;
 use matrix_sdk::{
     ruma::{
-        events::{
-            reaction::ReactionEventContent,
-            relation::{Annotation, Thread},
-            room::{
-                message::{
-                    ImageMessageEventContent, MessageType, Relation, ReplacementMetadata,
-                    RoomMessageEventContent,
-                },
-                ImageInfo, MediaSource,
-            },
+        events::room::{
+            message::{ImageMessageEventContent, MessageType, RoomMessageEventContent},
+            ImageInfo, MediaSource,
         },
         OwnedEventId, UInt,
     },
@@ -27,10 +20,8 @@ use tracing::{error, info, warn};
 
 use crate::{
     db::{self, AnswerRecord},
-    fetcher, state, BotContext,
+    fetcher, outgoing, state, BotContext,
 };
-
-use matrix_sdk::ruma::events::Mentions;
 
 /// Look up the display names of `user_ids` from room state.
 async fn fetch_names(room: &Room, user_ids: &[&str]) -> HashMap<String, String> {
@@ -238,11 +229,6 @@ fn question_text(
     lines.join("\n")
 }
 
-fn make_edit(event_id: OwnedEventId, text: &str) -> RoomMessageEventContent {
-    RoomMessageEventContent::text_plain(text)
-        .make_replacement(ReplacementMetadata::new(event_id, None))
-}
-
 /// Post the round's question message, retrying transient send failures.
 ///
 /// This is the one send in the round loop that the round cannot proceed
@@ -252,20 +238,21 @@ fn make_edit(event_id: OwnedEventId, text: &str) -> RoomMessageEventContent {
 /// entire round via `?`: losing every remaining question and leaving the
 /// round's DB record permanently unfinished.
 ///
-/// mxbot-common's `send_with_retry_txn` retries transient failures (429,
-/// 5xx, network) for about 15 s; a few such runs cover the ~30 s hiccup.
+/// mxbot-common's `send::post` retries transient failures (429, 5xx,
+/// network) for about 90 s; the runs are a margin on top.
 /// Every attempt reuses one transaction ID, so a retry after a lost
 /// response can't post the question twice. Permanent errors are not
 /// retried.
 async fn send_question_with_retry(
     room: &Room,
-    content: &RoomMessageEventContent,
+    question: &mxbot_common::format::Message,
 ) -> anyhow::Result<OwnedEventId> {
     const RUNS: u32 = 3;
-    let txn_id = matrix_sdk::ruma::TransactionId::new();
+    // one key for all runs: one transaction ID, as before
+    let key = SendKey::fresh();
     let mut run = 1;
     loop {
-        match send_with_retry_txn(room, content.clone(), &txn_id).await {
+        match send::post(room, question, &key).await {
             Ok(event_id) => return Ok(event_id),
             Err(e) if run < RUNS && mxbot_common::send::classify_error(&e).0 => {
                 warn!("Posting question failed ({e}), trying again ({run}/{RUNS})");
@@ -597,17 +584,8 @@ pub async fn start_quiz(
         for i in 0..reminders.len() {
             let secs_before = reminders[i];
             let time_str = format_countdown(secs_before);
-            let plain =
-                format!("🧠 Quiz starting in {time_str}! @room\n{n_questions} {qs} incoming.");
-            let html  = format!("🧠 <strong>Quiz starting in {time_str}!</strong> @room<br>{n_questions} {qs} incoming.");
-            let mut mentions = Mentions::new();
-            mentions.room = true;
-            send_with_retry(
-                &room,
-                RoomMessageEventContent::text_html(plain, html).add_mentions(mentions),
-            )
-            .await
-            .ok();
+            let reminder = outgoing::reminder(&time_str, n_questions, qs);
+            send::post(&room, &reminder, &SendKey::fresh()).await.ok();
             // Until the next reminder, or after the last one until the quiz.
             let before_start = reminders.get(i + 1).copied().unwrap_or(0);
             tokio::time::sleep_until(starts_at - tokio::time::Duration::from_secs(before_start))
@@ -625,9 +603,9 @@ pub async fn start_quiz(
     let questions: Vec<state::FetchedQuestion> = prefetch_handle.await.unwrap_or_default();
     let Some(round_len) = resolve_round_length(questions.len(), n_questions) else {
         error!("Round prefetch returned no usable questions, skipping this round");
-        send_with_retry(&room, RoomMessageEventContent::text_plain(
+        send::post(&room, &outgoing::notice(
             "⚠️ Couldn't prepare any questions for this round.\n📭 No question source is available, so I'm skipping it.",
-        )).await
+        ), &SendKey::fresh()).await
         .ok();
         return Ok(());
     };
@@ -671,17 +649,7 @@ pub async fn start_quiz(
 
         // ── Post question ─────────────────────────────────────────────────────
         let qt = question_text(q_num, round_len, &fetched, &choices, timeout, timeout);
-        let initial_text = if q_num == 1 {
-            format!("@room\n{qt}")
-        } else {
-            qt
-        };
-        let mut q_content = RoomMessageEventContent::text_plain(initial_text);
-        if q_num == 1 {
-            let mut m = Mentions::new();
-            m.room = true;
-            q_content = q_content.add_mentions(m);
-        }
+        let q_content = outgoing::question(&qt, q_num == 1);
         let q_event_id = match send_question_with_retry(&room, &q_content).await {
             Ok(id) => id,
             Err(e) => {
@@ -692,13 +660,14 @@ pub async fn start_quiz(
                     questions_asked,
                     "Ending round early: could not post question after retries: {e:#}"
                 );
-                send_with_retry(
+                send::post(
                     &room,
-                    RoomMessageEventContent::text_plain(format!(
+                    &outgoing::notice(&format!(
                         "⚠️ Lost connection to Matrix while posting Q{q_num}/{round_len}.\n\
                      🏁 Ending the round early ({questions_asked} question{} completed).",
                         if questions_asked == 1 { "" } else { "s" }
                     )),
+                    &SendKey::fresh(),
                 )
                 .await
                 .ok();
@@ -738,14 +707,14 @@ pub async fn start_quiz(
         };
 
         // ── Bot reacts so users can just tap ──────────────────────────────────
-        for emoji in &CHOICE_EMOJIS[..choices.len()] {
-            send_with_retry(
-                &room,
-                ReactionEventContent::new(Annotation::new(q_event_id.clone(), emoji.to_string())),
-            )
-            .await
-            .ok();
-        }
+        let buttons = SendKey::new("quiz:buttons", &q_event_id);
+        mxbot_common::reaction::buttons(
+            &room,
+            &q_event_id,
+            &CHOICE_EMOJIS[..choices.len()],
+            &buttons,
+        )
+        .await;
 
         // ── Register active quiz ──────────────────────────────────────────────
         {
@@ -768,23 +737,25 @@ pub async fn start_quiz(
             remaining -= EDIT_INTERVAL;
             tokio::time::sleep_until(answers_close - tokio::time::Duration::from_secs(remaining))
                 .await;
-            send_with_retry(
+            send::post(
                 &room,
-                make_edit(
+                &outgoing::countdown(
                     q_event_id.clone(),
                     &question_text(q_num, round_len, &fetched, &choices, timeout, remaining),
                 ),
+                &SendKey::fresh(),
             )
             .await
             .ok();
         }
         tokio::time::sleep_until(answers_close).await;
-        send_with_retry(
+        send::post(
             &room,
-            make_edit(
+            &outgoing::countdown(
                 q_event_id.clone(),
                 &question_text(q_num, round_len, &fetched, &choices, timeout, 0),
             ),
+            &SendKey::fresh(),
         )
         .await
         .ok();
@@ -946,28 +917,15 @@ pub(crate) async fn evaluate_question(
     }
 
     // ── Result message ────────────────────────────────────────────────────
-    let mut result_lines = vec![format!("✅ {correct_emoji} **{correct_text}**")];
-    if answers.is_empty() {
-        result_lines.push("🤷 No answers.".to_owned());
-    } else if correct_users.is_empty() {
-        result_lines.push("Nobody got it right 😅".to_owned());
-    } else {
-        result_lines.push(format!("🎉 {}", correct_users.join(", ")));
-    }
-    if !wrong_users.is_empty() {
-        let wrong_str = wrong_users
-            .iter()
-            .map(|&(uid, choice)| {
-                let emoji = CHOICE_EMOJIS.get(choice as usize).copied().unwrap_or("?");
-                format!("{uid} ({emoji})")
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        result_lines.push(format!("❌ {wrong_str}"));
-    }
-    if let Some(inter_pause) = next_in {
-        result_lines.push(format!("⏭️ Next in {inter_pause}s"));
-    }
+    let wrong_shown: Vec<(&str, &str)> = wrong_users
+        .iter()
+        .map(|&(uid, choice)| {
+            (
+                uid,
+                CHOICE_EMOJIS.get(choice as usize).copied().unwrap_or("?"),
+            )
+        })
+        .collect();
 
     let all_user_ids: Vec<String> = answers.keys().cloned().collect();
     {
@@ -976,9 +934,18 @@ pub(crate) async fn evaluate_question(
         if let Err(e) = ctx.db.update_display_names(&names).await {
             warn!("DB update_display_names failed: {e}");
         }
-        let send_result = send_with_retry(
+        let send_result = send::post(
             room,
-            crate::format::mentionify_with_names(&result_lines.join("\n"), &names),
+            &outgoing::result(
+                correct_emoji,
+                correct_text,
+                &correct_users,
+                &wrong_shown,
+                !answers.is_empty(),
+                next_in,
+                &names,
+            ),
+            &SendKey::fresh(),
         )
         .await;
 
@@ -1013,19 +980,16 @@ pub(crate) async fn evaluate_question(
                                 dims,
                                 result_event_id.clone(),
                             );
-                            send_with_retry(&room2, img_msg).await.ok();
+                            send::post(&room2, &img_msg, &SendKey::fresh()).await.ok();
                         }
                     }
                 }
 
                 // Post the explanation text as a reply (shows quote box).
-                let mut content =
-                    RoomMessageEventContent::text_plain(format!("💡 {}", result.text));
-                content.relates_to = Some(Relation::Thread(Thread::reply(
-                    result_event_id.clone(),
-                    result_event_id,
-                )));
-                send_with_retry(&room2, content).await.ok();
+                let explanation = outgoing::explanation(&result.text, result_event_id);
+                send::post(&room2, &explanation, &SendKey::fresh())
+                    .await
+                    .ok();
             });
         }
     }
@@ -1094,19 +1058,12 @@ pub(crate) async fn post_round_summary(
         .map(crate::leaderboard::mention_names)
         .unwrap_or_default();
     names.extend(fetch_names(room, &user_ids).await);
-    let mut content = crate::format::mentionify_with_names(&summary_lines.join("\n"), &names);
     // Notify this round's players only. The appended monthly board lists
     // everyone who played this month, and they shouldn't be pinged by a
     // round they sat out.
-    content.mentions = Some(round_mentions(round_scores.keys()));
-    send_with_retry(room, content).await.ok();
-}
-
-/// Mentions for the players of a round (unparseable IDs are skipped).
-fn round_mentions<'a>(users: impl Iterator<Item = &'a String>) -> Mentions {
-    Mentions::with_user_ids(
-        users.filter_map(|u| matrix_sdk::ruma::OwnedUserId::try_from(u.as_str()).ok()),
-    )
+    let players: Vec<&String> = round_scores.keys().collect();
+    let summary = outgoing::summary(&summary_lines.join("\n"), &names, &players);
+    send::post(room, &summary, &SendKey::fresh()).await.ok();
 }
 
 /// The round's ranking lines. Equal scores share a rank (the name order
@@ -1154,7 +1111,7 @@ fn explainer_image_content(
     size: usize,
     dims: Option<(u32, u32)>,
     result_event_id: OwnedEventId,
-) -> RoomMessageEventContent {
+) -> mxbot_common::format::Message {
     let mut img_content = ImageMessageEventContent::new(answer, source);
     let mut info = ImageInfo::new();
     info.mimetype = Some(content_type);
@@ -1164,9 +1121,8 @@ fn explainer_image_content(
         info.height = UInt::new(h as u64);
     }
     img_content.info = Some(Box::new(info));
-    let mut img_msg = RoomMessageEventContent::new(MessageType::Image(img_content));
-    img_msg.relates_to = Some(Relation::Thread(Thread::without_fallback(result_event_id)));
-    img_msg
+    let img_msg = RoomMessageEventContent::new(MessageType::Image(img_content));
+    outgoing::explainer_image(img_msg, result_event_id)
 }
 
 #[cfg(test)]
@@ -1184,13 +1140,14 @@ mod tests {
             "$result:example.org".try_into().unwrap(),
         );
         assert_eq!(
-            serde_json::to_value(&content).unwrap(),
+            content.to_json(None),
             serde_json::json!({
                 "msgtype": "m.image",
                 "body": "Lisbon",
                 "url": "mxc://example.org/abc",
                 "info": { "mimetype": "image/jpeg", "size": 5000, "w": 640, "h": 480 },
-                "m.relates_to": { "rel_type": "m.thread", "event_id": "$result:example.org" }
+                "m.relates_to": { "rel_type": "m.thread", "event_id": "$result:example.org" },
+                "m.mentions": {}
             })
         );
     }
@@ -1216,7 +1173,7 @@ mod tests {
             None,
             "$result:example.org".try_into().unwrap(),
         );
-        let json = serde_json::to_value(&content).unwrap();
+        let json = content.to_json(None);
         assert!(json.get("url").is_none(), "{json}");
         assert_eq!(json["file"]["url"], "mxc://example.org/enc");
         assert_eq!(json["m.relates_to"]["rel_type"], "m.thread");
@@ -1546,9 +1503,11 @@ mod tests {
     #[test]
     fn round_summary_notifies_only_the_rounds_players() {
         let players = scores(&[("alice", 3), ("bob", 1)]);
-        let mentions = round_mentions(players.keys());
+        let players: Vec<&String> = players.keys().collect();
+        let summary = outgoing::summary("🏁", &HashMap::new(), &players).to_json(None);
+        let mentions = &summary["m.mentions"];
 
-        assert_eq!(mentions.user_ids.len(), 2);
-        assert!(!mentions.room);
+        assert_eq!(mentions["user_ids"].as_array().unwrap().len(), 2);
+        assert!(mentions.get("room").is_none());
     }
 }
