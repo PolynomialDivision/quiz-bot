@@ -31,6 +31,7 @@ mod explainer;
 mod fetcher;
 mod format;
 mod groq;
+mod interrupted;
 mod leaderboard;
 mod quiz;
 mod scheduler;
@@ -318,6 +319,8 @@ async fn main() -> Result<()> {
     // ── Initial sync ──────────────────────────────────────────────────────────
     bot.initial_sync().await;
     info!("Initial sync complete");
+    // before the scheduler: a round a restart cut off is ended first
+    interrupted::close_interrupted_rounds(&ctx, &client).await;
 
     // Rounds up to 10 minutes apart, each a few LLM calls with retries (or
     // the one-time dataset download).

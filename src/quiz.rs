@@ -615,10 +615,6 @@ pub async fn start_quiz(
         }
     }
 
-    let tz: Tz = ctx.config.schedule.timezone;
-    let local_date = chrono::Utc::now().with_timezone(&tz).date_naive();
-    let leaderboard_month = crate::leaderboard::YearMonth::containing(local_date);
-
     // ── Resolve the preloaded question set ────────────────────────────────────
     //
     // The round runs entirely off this set. No on-demand fetching happens
@@ -809,154 +805,27 @@ pub async fn start_quiz(
             "Freezing answers for evaluation (pre-reconciliation)"
         );
 
-        // ── Reconcile reactions from server ───────────────────────────────────
-        reconcile_reactions(
+        // ── Evaluate and post the result ──────────────────────────────────────
+        let asked = Asked {
+            round_id,
+            question_id,
+            event_id: q_event_id.clone(),
+            choices: choices.clone(),
+            correct_index,
+            question_text: fetched.question.clone(),
+            correct_answer: fetched.correct_answer.clone(),
+        };
+        evaluate_question(
+            &ctx,
             &client,
             &room,
-            &q_event_id,
-            choices.len() as u8,
+            &asked,
             &mut answers,
+            &mut round_scores,
+            (q_num < round_len).then_some(inter_pause),
         )
         .await;
-
-        // ── Build correct / wrong lists ───────────────────────────────────────
-        let correct_emoji = CHOICE_EMOJIS[correct_index as usize];
-        let correct_text = &choices[correct_index as usize];
-
-        let mut correct_users: Vec<&str> = answers
-            .iter()
-            .filter(|(_, r)| r.choice == correct_index)
-            .map(|(k, _)| k.as_str())
-            .collect();
-        // Keep the choice alongside each wrong user so we can show what they picked.
-        let mut wrong_users: Vec<(&str, u8)> = answers
-            .iter()
-            .filter(|(_, r)| r.choice != correct_index)
-            .map(|(k, r)| (k.as_str(), r.choice))
-            .collect();
-        correct_users.sort();
-        wrong_users.sort_by_key(|&(uid, _)| uid);
-
-        // Update round scores.
-        for (user_id, rec) in &answers {
-            let entry: &mut (u32, u32) = round_scores.entry(user_id.clone()).or_default();
-            entry.1 += 1;
-            if rec.choice == correct_index {
-                entry.0 += 1;
-            }
-        }
-
-        // ── Persist to DB ─────────────────────────────────────────────────────
-        if let Some(question_id) = question_id {
-            if let Err(e) = ctx
-                .db
-                .insert_answers(question_id, round_id, &answers, correct_index)
-                .await
-            {
-                error!("DB insert_answers failed: {e}");
-            }
-            if let Err(e) = ctx
-                .db
-                .update_question_stats(
-                    question_id,
-                    answers.len() as i32,
-                    correct_users.len() as i32,
-                    wrong_users.len() as i32,
-                )
-                .await
-            {
-                error!("DB update_question_stats failed: {e}");
-            }
-        }
-
         questions_asked = q_num;
-
-        // ── Result message ────────────────────────────────────────────────────
-        let mut result_lines = vec![format!("✅ {correct_emoji} **{correct_text}**")];
-        if answers.is_empty() {
-            result_lines.push("🤷 No answers.".to_owned());
-        } else if correct_users.is_empty() {
-            result_lines.push("Nobody got it right 😅".to_owned());
-        } else {
-            result_lines.push(format!("🎉 {}", correct_users.join(", ")));
-        }
-        if !wrong_users.is_empty() {
-            let wrong_str = wrong_users
-                .iter()
-                .map(|&(uid, choice)| {
-                    let emoji = CHOICE_EMOJIS.get(choice as usize).copied().unwrap_or("?");
-                    format!("{uid} ({emoji})")
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            result_lines.push(format!("❌ {wrong_str}"));
-        }
-        if q_num < round_len {
-            result_lines.push(format!("⏭️ Next in {inter_pause}s"));
-        }
-
-        let all_user_ids: Vec<String> = answers.keys().cloned().collect();
-        {
-            let user_refs: Vec<&str> = all_user_ids.iter().map(String::as_str).collect();
-            let names = fetch_names(&room, &user_refs).await;
-            if let Err(e) = ctx.db.update_display_names(&names).await {
-                warn!("DB update_display_names failed: {e}");
-            }
-            let send_result = send_with_retry(
-                &room,
-                crate::format::mentionify_with_names(&result_lines.join("\n"), &names),
-            )
-            .await;
-
-            // If configured, post a quiz explanation (+ image) as a thread reply.
-            if let (Ok(resp), Some(api_key)) = (send_result, ctx.config.explainer.api_key.clone()) {
-                let result_event_id = resp;
-                let model = ctx.config.explainer.model.clone();
-                let question = fetched.question.clone();
-                let answer = fetched.correct_answer.clone();
-                let room2 = room.clone();
-                tokio::spawn(async move {
-                    let Some(result) =
-                        crate::explainer::explain(&question, &answer, &api_key, &model).await
-                    else {
-                        return;
-                    };
-
-                    // Upload and post the image first (no quote box) so it
-                    // appears above the explanation text.
-                    if let Some(img_url) = result.image_url {
-                        if let Some((bytes, ct)) =
-                            crate::explainer::fetch_image_bytes(&img_url).await
-                        {
-                            let mime: mime::Mime = ct.parse().unwrap_or(mime::IMAGE_JPEG);
-                            let dims = crate::explainer::image_dimensions(&bytes);
-                            let size = bytes.len();
-                            // Encrypted for an encrypted room.
-                            if let Ok(source) = media::upload(&room2, &mime, bytes).await {
-                                let img_msg = explainer_image_content(
-                                    answer.clone(),
-                                    source,
-                                    ct,
-                                    size,
-                                    dims,
-                                    result_event_id.clone(),
-                                );
-                                send_with_retry(&room2, img_msg).await.ok();
-                            }
-                        }
-                    }
-
-                    // Post the explanation text as a reply (shows quote box).
-                    let mut content =
-                        RoomMessageEventContent::text_plain(format!("💡 {}", result.text));
-                    content.relates_to = Some(Relation::Thread(Thread::reply(
-                        result_event_id.clone(),
-                        result_event_id,
-                    )));
-                    send_with_retry(&room2, content).await.ok();
-                });
-            }
-        }
 
         if q_num < round_len {
             tokio::time::sleep(tokio::time::Duration::from_secs(inter_pause)).await;
@@ -981,69 +850,256 @@ pub async fn start_quiz(
     }
 
     // ── Round summary ─────────────────────────────────────────────────────────
-    {
-        let mut summary_lines = vec![format!("🏁 Round done · {questions_asked} Qs")];
-
-        if round_scores.is_empty() {
-            summary_lines.push(String::new());
-            summary_lines.push("🤷 No answers this round.".to_owned());
-        } else {
-            summary_lines.push(String::new());
-            summary_lines.push("🎯 This round:".to_owned());
-            summary_lines.extend(round_podium_lines(&round_scores, questions_asked));
-        }
-
-        // Kept so its player names can be added to the mention map below:
-        // `leaderboard_text` embeds raw mxids that only this round's podium
-        // (via `fetch_names`) would otherwise resolve.
-        let mut monthly_board: Option<Vec<db::MonthlyLeaderboardEntry>> = None;
-        if let Ok((start, end)) = leaderboard_month.utc_bounds(tz) {
-            match (
-                ctx.db.monthly_leaderboard(start, end).await,
-                ctx.db.question_count_between(start, end).await,
-            ) {
-                (Ok(board), Ok(question_count)) => {
-                    summary_lines.push(String::new());
-                    summary_lines.extend(
-                        crate::leaderboard::leaderboard_text(
-                            leaderboard_month.month_name(),
-                            question_count,
-                            &board,
-                        )
-                        .lines()
-                        .map(str::to_owned),
-                    );
-                    monthly_board = Some(board);
-                }
-                (board, count) => {
-                    warn!(
-                        "Could not build monthly round leaderboard: board={:?}, count={:?}",
-                        board.err(),
-                        count.err()
-                    );
-                }
-            }
-        }
-
-        // Mention names: start from the monthly board's stored display names
-        // (covers players outside this round), then let this round's live
-        // room-state lookup override with fresher names for its participants.
-        let user_ids: Vec<&str> = round_scores.keys().map(String::as_str).collect();
-        let mut names = monthly_board
-            .as_deref()
-            .map(crate::leaderboard::mention_names)
-            .unwrap_or_default();
-        names.extend(fetch_names(&room, &user_ids).await);
-        let mut content = crate::format::mentionify_with_names(&summary_lines.join("\n"), &names);
-        // Notify this round's players only. The appended monthly board lists
-        // everyone who played this month, and they shouldn't be pinged by a
-        // round they sat out.
-        content.mentions = Some(round_mentions(round_scores.keys()));
-        send_with_retry(&room, content).await.ok();
-    }
+    post_round_summary(
+        &ctx,
+        &room,
+        &round_scores,
+        format!("🏁 Round done · {questions_asked} Qs"),
+        questions_asked,
+    )
+    .await;
 
     info!("Quiz round finished ({questions_asked} questions)");
     Ok(())
+}
+
+/// A question that was posted: what its evaluation needs.
+pub(crate) struct Asked {
+    pub(crate) round_id: i64,
+    /// Its row, when it was recorded.
+    pub(crate) question_id: Option<i64>,
+    pub(crate) event_id: OwnedEventId,
+    pub(crate) choices: Vec<String>,
+    pub(crate) correct_index: u8,
+    pub(crate) question_text: String,
+    pub(crate) correct_answer: String,
+}
+
+/// After its time ran out: complete `answers` from the reactions on the question, record
+/// them, add them to `round_scores`, and post the result (`next_in`: the pause before the next
+/// question, if one follows), with the explanation if one is configured.
+pub(crate) async fn evaluate_question(
+    ctx: &BotContext,
+    client: &Client,
+    room: &Room,
+    asked: &Asked,
+    answers: &mut HashMap<String, AnswerRecord>,
+    round_scores: &mut HashMap<String, (u32, u32)>,
+    next_in: Option<u64>,
+) {
+    let q_event_id = &asked.event_id;
+    let choices = &asked.choices;
+    let correct_index = asked.correct_index;
+    let question_id = asked.question_id;
+    let round_id = asked.round_id;
+    // ── Reconcile reactions from server ───────────────────────────────────
+    reconcile_reactions(client, room, q_event_id, choices.len() as u8, answers).await;
+
+    // ── Build correct / wrong lists ───────────────────────────────────────
+    let correct_emoji = CHOICE_EMOJIS[correct_index as usize];
+    let correct_text = &choices[correct_index as usize];
+
+    let mut correct_users: Vec<&str> = answers
+        .iter()
+        .filter(|(_, r)| r.choice == correct_index)
+        .map(|(k, _)| k.as_str())
+        .collect();
+    // Keep the choice alongside each wrong user so we can show what they picked.
+    let mut wrong_users: Vec<(&str, u8)> = answers
+        .iter()
+        .filter(|(_, r)| r.choice != correct_index)
+        .map(|(k, r)| (k.as_str(), r.choice))
+        .collect();
+    correct_users.sort();
+    wrong_users.sort_by_key(|&(uid, _)| uid);
+
+    // Update round scores.
+    for (user_id, rec) in answers.iter() {
+        let entry: &mut (u32, u32) = round_scores.entry(user_id.clone()).or_default();
+        entry.1 += 1;
+        if rec.choice == correct_index {
+            entry.0 += 1;
+        }
+    }
+
+    // ── Persist to DB ─────────────────────────────────────────────────────
+    if let Some(question_id) = question_id {
+        if let Err(e) = ctx
+            .db
+            .insert_answers(question_id, round_id, answers, correct_index)
+            .await
+        {
+            error!("DB insert_answers failed: {e}");
+        }
+        if let Err(e) = ctx
+            .db
+            .update_question_stats(
+                question_id,
+                answers.len() as i32,
+                correct_users.len() as i32,
+                wrong_users.len() as i32,
+            )
+            .await
+        {
+            error!("DB update_question_stats failed: {e}");
+        }
+    }
+
+    // ── Result message ────────────────────────────────────────────────────
+    let mut result_lines = vec![format!("✅ {correct_emoji} **{correct_text}**")];
+    if answers.is_empty() {
+        result_lines.push("🤷 No answers.".to_owned());
+    } else if correct_users.is_empty() {
+        result_lines.push("Nobody got it right 😅".to_owned());
+    } else {
+        result_lines.push(format!("🎉 {}", correct_users.join(", ")));
+    }
+    if !wrong_users.is_empty() {
+        let wrong_str = wrong_users
+            .iter()
+            .map(|&(uid, choice)| {
+                let emoji = CHOICE_EMOJIS.get(choice as usize).copied().unwrap_or("?");
+                format!("{uid} ({emoji})")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        result_lines.push(format!("❌ {wrong_str}"));
+    }
+    if let Some(inter_pause) = next_in {
+        result_lines.push(format!("⏭️ Next in {inter_pause}s"));
+    }
+
+    let all_user_ids: Vec<String> = answers.keys().cloned().collect();
+    {
+        let user_refs: Vec<&str> = all_user_ids.iter().map(String::as_str).collect();
+        let names = fetch_names(room, &user_refs).await;
+        if let Err(e) = ctx.db.update_display_names(&names).await {
+            warn!("DB update_display_names failed: {e}");
+        }
+        let send_result = send_with_retry(
+            room,
+            crate::format::mentionify_with_names(&result_lines.join("\n"), &names),
+        )
+        .await;
+
+        // If configured, post a quiz explanation (+ image) as a thread reply.
+        if let (Ok(resp), Some(api_key)) = (send_result, ctx.config.explainer.api_key.clone()) {
+            let result_event_id = resp;
+            let model = ctx.config.explainer.model.clone();
+            let question = asked.question_text.clone();
+            let answer = asked.correct_answer.clone();
+            let room2 = room.clone();
+            tokio::spawn(async move {
+                let Some(result) =
+                    crate::explainer::explain(&question, &answer, &api_key, &model).await
+                else {
+                    return;
+                };
+
+                // Upload and post the image first (no quote box) so it
+                // appears above the explanation text.
+                if let Some(img_url) = result.image_url {
+                    if let Some((bytes, ct)) = crate::explainer::fetch_image_bytes(&img_url).await {
+                        let mime: mime::Mime = ct.parse().unwrap_or(mime::IMAGE_JPEG);
+                        let dims = crate::explainer::image_dimensions(&bytes);
+                        let size = bytes.len();
+                        // Encrypted for an encrypted room.
+                        if let Ok(source) = media::upload(&room2, &mime, bytes).await {
+                            let img_msg = explainer_image_content(
+                                answer.clone(),
+                                source,
+                                ct,
+                                size,
+                                dims,
+                                result_event_id.clone(),
+                            );
+                            send_with_retry(&room2, img_msg).await.ok();
+                        }
+                    }
+                }
+
+                // Post the explanation text as a reply (shows quote box).
+                let mut content =
+                    RoomMessageEventContent::text_plain(format!("💡 {}", result.text));
+                content.relates_to = Some(Relation::Thread(Thread::reply(
+                    result_event_id.clone(),
+                    result_event_id,
+                )));
+                send_with_retry(&room2, content).await.ok();
+            });
+        }
+    }
+}
+
+/// The round's end: `first_line`, its ranking, and the monthly leaderboard.
+pub(crate) async fn post_round_summary(
+    ctx: &BotContext,
+    room: &Room,
+    round_scores: &HashMap<String, (u32, u32)>,
+    first_line: String,
+    questions_asked: u32,
+) {
+    let tz: Tz = ctx.config.schedule.timezone;
+    let local_date = chrono::Utc::now().with_timezone(&tz).date_naive();
+    let leaderboard_month = crate::leaderboard::YearMonth::containing(local_date);
+    let mut summary_lines = vec![first_line];
+
+    if round_scores.is_empty() {
+        summary_lines.push(String::new());
+        summary_lines.push("🤷 No answers this round.".to_owned());
+    } else {
+        summary_lines.push(String::new());
+        summary_lines.push("🎯 This round:".to_owned());
+        summary_lines.extend(round_podium_lines(round_scores, questions_asked));
+    }
+
+    // Kept so its player names can be added to the mention map below:
+    // `leaderboard_text` embeds raw mxids that only this round's podium
+    // (via `fetch_names`) would otherwise resolve.
+    let mut monthly_board: Option<Vec<db::MonthlyLeaderboardEntry>> = None;
+    if let Ok((start, end)) = leaderboard_month.utc_bounds(tz) {
+        match (
+            ctx.db.monthly_leaderboard(start, end).await,
+            ctx.db.question_count_between(start, end).await,
+        ) {
+            (Ok(board), Ok(question_count)) => {
+                summary_lines.push(String::new());
+                summary_lines.extend(
+                    crate::leaderboard::leaderboard_text(
+                        leaderboard_month.month_name(),
+                        question_count,
+                        &board,
+                    )
+                    .lines()
+                    .map(str::to_owned),
+                );
+                monthly_board = Some(board);
+            }
+            (board, count) => {
+                warn!(
+                    "Could not build monthly round leaderboard: board={:?}, count={:?}",
+                    board.err(),
+                    count.err()
+                );
+            }
+        }
+    }
+
+    // Mention names: start from the monthly board's stored display names
+    // (covers players outside this round), then let this round's live
+    // room-state lookup override with fresher names for its participants.
+    let user_ids: Vec<&str> = round_scores.keys().map(String::as_str).collect();
+    let mut names = monthly_board
+        .as_deref()
+        .map(crate::leaderboard::mention_names)
+        .unwrap_or_default();
+    names.extend(fetch_names(room, &user_ids).await);
+    let mut content = crate::format::mentionify_with_names(&summary_lines.join("\n"), &names);
+    // Notify this round's players only. The appended monthly board lists
+    // everyone who played this month, and they shouldn't be pinged by a
+    // round they sat out.
+    content.mentions = Some(round_mentions(round_scores.keys()));
+    send_with_retry(room, content).await.ok();
 }
 
 /// Mentions for the players of a round (unparseable IDs are skipped).

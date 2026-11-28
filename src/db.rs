@@ -456,6 +456,147 @@ impl Db {
     }
 }
 
+// ── Rounds a restart interrupted ─────────────────────────────────────────────
+
+/// A round begun and not finished (`ended_at` unset): the bot stopped during it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnfinishedRound {
+    pub id: i64,
+    pub started_at: DateTime<Utc>,
+}
+
+/// The question of an unfinished round that was running: posted, not evaluated yet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunningQuestion {
+    pub id: i64,
+    pub question_num: i32,
+    pub matrix_event_id: String,
+    pub question_text: String,
+    pub choices: Vec<String>,
+    pub correct_index: u8,
+    pub correct_answer_text: String,
+    pub asked_at: DateTime<Utc>,
+}
+
+fn parse_utc(text: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(text)
+        .map(|t| t.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now())
+}
+
+impl Db {
+    /// The rounds in `room_id` begun and not finished, oldest first.
+    pub async fn unfinished_rounds(&self, room_id: &str) -> Result<Vec<UnfinishedRound>> {
+        let room_id = room_id.to_owned();
+        self.run(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, started_at FROM rounds
+                 WHERE room_id = ?1 AND ended_at IS NULL ORDER BY id",
+            )?;
+            let rows = stmt.query_map(params![room_id], |r| {
+                Ok(UnfinishedRound {
+                    id: r.get(0)?,
+                    started_at: parse_utc(&r.get::<_, String>(1)?),
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+    }
+
+    /// How many questions of `round_id` were evaluated (their counts are recorded).
+    pub async fn evaluated_questions(&self, round_id: i64) -> Result<u32> {
+        self.run(move |conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM questions
+                 WHERE round_id = ?1 AND n_answers_received IS NOT NULL",
+                params![round_id],
+                |r| r.get::<_, u32>(0),
+            )?)
+        })
+        .await
+    }
+
+    /// The question of `round_id` that was posted and not evaluated, if any (the last one).
+    pub async fn running_question(&self, round_id: i64) -> Result<Option<RunningQuestion>> {
+        self.run(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT id, question_num, matrix_event_id, question_text, choices,
+                            correct_index, correct_answer_text, asked_at
+                     FROM questions
+                     WHERE round_id = ?1 AND n_answers_received IS NULL
+                       AND matrix_event_id IS NOT NULL
+                     ORDER BY question_num DESC LIMIT 1",
+                    params![round_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i32>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, i64>(5)?,
+                            r.get::<_, String>(6)?,
+                            r.get::<_, String>(7)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((id, num, event, text, choices, correct, answer, asked)) = row else {
+                return Ok(None);
+            };
+            Ok(Some(RunningQuestion {
+                id,
+                question_num: num,
+                matrix_event_id: event,
+                question_text: text,
+                choices: serde_json::from_str(&choices).context("a question's choices")?,
+                correct_index: u8::try_from(correct).unwrap_or(0),
+                correct_answer_text: answer,
+                asked_at: parse_utc(&asked),
+            }))
+        })
+        .await
+    }
+
+    /// Each player's (correct, answered) in `round_id` so far, from the recorded answers.
+    pub async fn round_scores_so_far(&self, round_id: i64) -> Result<HashMap<String, (u32, u32)>> {
+        self.run(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT user_id, SUM(is_correct), COUNT(*) FROM answers
+                 WHERE round_id = ?1 GROUP BY user_id",
+            )?;
+            let rows = stmt.query_map(params![round_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (r.get::<_, u32>(1)?, r.get::<_, u32>(2)?),
+                ))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
+        })
+        .await
+    }
+
+    /// Move a round and its questions `by` into the past (tests).
+    #[cfg(test)]
+    pub async fn backdate_round(&self, round_id: i64, by: chrono::Duration) -> Result<()> {
+        let at = (Utc::now() - by).to_rfc3339_opts(SecondsFormat::Millis, true);
+        self.run(move |conn| {
+            conn.execute(
+                "UPDATE rounds SET started_at = ?1 WHERE id = ?2",
+                params![at, round_id],
+            )?;
+            conn.execute(
+                "UPDATE questions SET asked_at = ?1 WHERE round_id = ?2",
+                params![at, round_id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+}
+
 // ── Questions ─────────────────────────────────────────────────────────────────
 
 pub struct QuestionParams<'a> {
