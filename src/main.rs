@@ -2,18 +2,11 @@ use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use mxbot_common::{
-    admin::Dispatch,
+    dispatch::{Event, InboundBuilder, Reaction, Rooms, Said},
     format::Message,
     matrix_sdk::{
-        deserialized_responses::EncryptionInfo,
-        ruma::{
-            events::{
-                reaction::OriginalSyncReactionEvent,
-                room::message::{MessageType, OriginalSyncRoomMessageEvent},
-            },
-            OwnedRoomId, OwnedUserId,
-        },
-        Client, Room, RoomState,
+        ruma::{OwnedRoomId, OwnedUserId},
+        Client,
     },
     send::{self, SendKey},
     settings::Settings,
@@ -82,6 +75,7 @@ async fn command_reply(ctx: &BotContext, sender: &OwnedUserId, body: &str) -> Op
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    mxbot_common::health::check_if_asked();
     mxbot_common::logging::init("quiz_bot");
 
     let config: Config =
@@ -142,7 +136,7 @@ async fn main() -> Result<()> {
         settings,
     };
 
-    install_handlers(&bot, &ctx);
+    inbound(&bot, &ctx).start().await?;
 
     // ── Initial sync ──────────────────────────────────────────────────────────
     bot.initial_sync().await;
@@ -164,173 +158,139 @@ async fn main() -> Result<()> {
     bot.run().await
 }
 
-/// The handlers: commands and `!a`–`!d` answers in the quiz room (admin commands in an
-/// admin's direct chat), and 🇦–🇩 reactions on the active question.
-fn install_handlers(bot: &Bot, ctx: &BotContext) {
-    let client = bot.client.clone();
-    let bot_user_id = bot.user_id.clone();
-    // ── Message / command handler ─────────────────────────────────────────────
-    client.add_event_handler({
-        let ctx = ctx.clone();
-        let bot = bot.clone();
-        move |ev: OriginalSyncRoomMessageEvent,
-              room: Room,
-              client: Client,
-              encryption: Option<EncryptionInfo>| {
-            let ctx = ctx.clone();
-            let bot = bot.clone();
-            async move {
-                if ev.sender == bot.user_id || room.state() != RoomState::Joined {
-                    return;
-                }
-                match bot.admin.handle(&room, &ev, encryption.as_ref()).await {
-                    Dispatch::Handled => return,
-                    Dispatch::AdminDm => {
-                        // Admin commands sent privately are answered privately.
-                        let MessageType::Text(text) = &ev.content.msgtype else {
-                            return;
-                        };
-                        if let Some(reply) = command_reply(&ctx, &ev.sender, text.body.trim()).await
-                        {
-                            send::post(&room, &reply, &SendKey::fresh()).await.ok();
-                        }
-                        return;
-                    }
-                    Dispatch::Continue => {}
-                }
-                if room.room_id() != ctx.room_id {
-                    return;
-                }
+/// What the bot receives (the admin console runs in the pipeline): commands and `!a`–`!d`
+/// answers in the quiz room, an admin's commands in their direct chat, and 🇦–🇩 on the
+/// active question.
+fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
+    let (messages, reactions) = (ctx.clone(), ctx.clone());
+    bot.inbound()
+        .rooms(Rooms::only([ctx.room_id.clone()]))
+        .on_message(move |event: Event, said: Said| {
+            let ctx = messages.clone();
+            async move { on_message(&ctx, &event, &said).await }
+        })
+        .on_reaction(move |event: Event, reaction: Reaction| {
+            let ctx = reactions.clone();
+            async move { on_reaction(&ctx, &event, &reaction).await }
+        })
+}
 
-                let MessageType::Text(ref text) = ev.content.msgtype else {
-                    return;
-                };
-                let body = text.body.trim();
-                if !body.starts_with('!') {
-                    return;
-                }
-
-                // Quiz answer shorthand: !a / !b / !c / !d
-                let answer_index: Option<u8> = match body.to_lowercase().as_str() {
-                    "!a" => Some(0),
-                    "!b" => Some(1),
-                    "!c" => Some(2),
-                    "!d" => Some(3),
-                    _ => None,
-                };
-                if let Some(choice_index) = answer_index {
-                    let user = ev.sender.as_str().to_owned();
-                    let mut aq = ctx.active_quiz.lock().await;
-                    if let Some(quiz) = aq.as_mut().filter(|q| q.is_choice(choice_index)) {
-                        quiz.record_answer(user, choice_index, "text");
-                    }
-                    return;
-                }
-
-                // Regular commands.
-                if let Some(reply) = command_reply(&ctx, &ev.sender, body).await {
-                    if let Some(r) = client.get_room(&ctx.room_id) {
-                        send::post(&r, &reply.answer_in_thread(&ev), &SendKey::fresh())
-                            .await
-                            .ok();
-                    }
-                }
-            }
+async fn on_message(ctx: &BotContext, event: &Event, said: &Said) {
+    if !said.is_text() {
+        return;
+    }
+    let body = said.raw_body().trim();
+    if !body.starts_with('!') {
+        return;
+    }
+    if event.console {
+        // Admin commands sent privately are answered privately.
+        if let Some(reply) = command_reply(ctx, &event.sender, body).await {
+            send::post(&event.room, &reply, &SendKey::fresh())
+                .await
+                .ok();
         }
-    });
+        return;
+    }
 
-    // ── Reaction handler: quiz answers ───────────────────────────────────────
-    client.add_event_handler({
-        let ctx = ctx.clone();
-        let bot_user_id = bot_user_id.clone();
-        move |ev: OriginalSyncReactionEvent, room: Room, _client: Client| {
-            let ctx = ctx.clone();
-            let bot_user_id = bot_user_id.clone();
-            async move {
-                // Routine, high-volume, and uninteresting: the bot's own
-                // tap-to-answer reactions and anything outside the quiz
-                // room. Not logged: logging every one would drown out the
-                // reactions that actually matter below.
-                if ev.sender == bot_user_id {
-                    return;
-                }
-                if room.state() != RoomState::Joined {
-                    return;
-                }
-                if room.room_id() != ctx.room_id {
-                    return;
-                }
-
-                let key = ev.content.relates_to.key.as_str();
-                let choice_index = match key {
-                    "🇦" => 0u8,
-                    "🇧" => 1,
-                    "🇨" => 2,
-                    "🇩" => 3,
-                    // Not an answer reaction (e.g. 👍 on some other message).
-                    // This is the overwhelming majority of room reactions, so
-                    // stays silent too.
-                    _ => return,
-                };
-
-                let reacted_to = ev.content.relates_to.event_id.clone();
-                let sender = ev.sender.as_str().to_owned();
-
-                // From here on, a real answer-shaped reaction was received.
-                // Every outcome is logged so a lost answer can be traced.
-                let mut aq = ctx.active_quiz.lock().await;
-                let result =
-                    quiz::apply_reaction(&mut aq, &reacted_to, sender.clone(), choice_index);
-                match result {
-                    quiz::ReactionResult::Accepted(quiz::AnswerOutcome::New) => info!(
-                        reaction_event_id = %ev.event_id,
-                        reacted_to = %reacted_to,
-                        sender = %sender,
-                        key,
-                        received_at = %ev.origin_server_ts.get(),
-                        "Reaction accepted"
-                    ),
-                    quiz::ReactionResult::Accepted(quiz::AnswerOutcome::Replaced { previous }) => {
-                        info!(
-                            reaction_event_id = %ev.event_id,
-                            reacted_to = %reacted_to,
-                            sender = %sender,
-                            key,
-                            received_at = %ev.origin_server_ts.get(),
-                            previous_choice = previous,
-                            "Reaction accepted: replaced previous answer"
-                        )
-                    }
-                    quiz::ReactionResult::Accepted(quiz::AnswerOutcome::Unchanged) => info!(
-                        reaction_event_id = %ev.event_id,
-                        reacted_to = %reacted_to,
-                        sender = %sender,
-                        key,
-                        "Reaction ignored: duplicate of the sender's existing answer"
-                    ),
-                    quiz::ReactionResult::WrongQuestion => info!(
-                        reaction_event_id = %ev.event_id,
-                        reacted_to = %reacted_to,
-                        sender = %sender,
-                        key,
-                        "Reaction ignored: targets a different (stale) question"
-                    ),
-                    quiz::ReactionResult::NoActiveQuestion => info!(
-                        reaction_event_id = %ev.event_id,
-                        reacted_to = %reacted_to,
-                        sender = %sender,
-                        key,
-                        "Reaction ignored: no quiz question is currently active"
-                    ),
-                    quiz::ReactionResult::NotAChoice => info!(
-                        reaction_event_id = %ev.event_id,
-                        reacted_to = %reacted_to,
-                        sender = %sender,
-                        key,
-                        "Reaction ignored: the question has no such answer"
-                    ),
-                }
-            }
+    // Quiz answer shorthand: !a / !b / !c / !d
+    let answer_index: Option<u8> = match body.to_lowercase().as_str() {
+        "!a" => Some(0),
+        "!b" => Some(1),
+        "!c" => Some(2),
+        "!d" => Some(3),
+        _ => None,
+    };
+    if let Some(choice_index) = answer_index {
+        let user = event.sender.as_str().to_owned();
+        let mut aq = ctx.active_quiz.lock().await;
+        if let Some(quiz) = aq.as_mut().filter(|q| q.is_choice(choice_index)) {
+            quiz.record_answer(user, choice_index, "text");
         }
-    });
+        return;
+    }
+
+    // Regular commands.
+    if let (Some(reply), Some(ev)) = (
+        command_reply(ctx, &event.sender, body).await,
+        event.message_event(),
+    ) {
+        send::post(&event.room, &reply.answer_in_thread(&ev), &SendKey::fresh())
+            .await
+            .ok();
+    }
+}
+
+async fn on_reaction(ctx: &BotContext, event: &Event, reaction: &Reaction) {
+    // An admin's tap in their direct chat answers nothing.
+    if event.console {
+        return;
+    }
+    let key = reaction.key.as_str();
+    let choice_index = match key {
+        "🇦" => 0u8,
+        "🇧" => 1,
+        "🇨" => 2,
+        "🇩" => 3,
+        // Not an answer reaction (e.g. 👍 on some other message). This is the
+        // overwhelming majority of room reactions, so stays silent.
+        _ => return,
+    };
+
+    let reacted_to = reaction.target.clone();
+    let sender = event.sender.as_str().to_owned();
+    let received_at = event.sent_at.get();
+
+    // From here on, a real answer-shaped reaction was received. Every outcome
+    // is logged so a lost answer can be traced.
+    let mut aq = ctx.active_quiz.lock().await;
+    let result = quiz::apply_reaction(&mut aq, &reacted_to, sender.clone(), choice_index);
+    let reaction_event_id = &event.event_id;
+    match result {
+        quiz::ReactionResult::Accepted(quiz::AnswerOutcome::New) => info!(
+            %reaction_event_id,
+            %reacted_to,
+            %sender,
+            key,
+            %received_at,
+            "Reaction accepted"
+        ),
+        quiz::ReactionResult::Accepted(quiz::AnswerOutcome::Replaced { previous }) => info!(
+            %reaction_event_id,
+            %reacted_to,
+            %sender,
+            key,
+            %received_at,
+            previous_choice = previous,
+            "Reaction accepted: replaced previous answer"
+        ),
+        quiz::ReactionResult::Accepted(quiz::AnswerOutcome::Unchanged) => info!(
+            %reaction_event_id,
+            %reacted_to,
+            %sender,
+            key,
+            "Reaction ignored: duplicate of the sender's existing answer"
+        ),
+        quiz::ReactionResult::WrongQuestion => info!(
+            %reaction_event_id,
+            %reacted_to,
+            %sender,
+            key,
+            "Reaction ignored: targets a different (stale) question"
+        ),
+        quiz::ReactionResult::NoActiveQuestion => info!(
+            %reaction_event_id,
+            %reacted_to,
+            %sender,
+            key,
+            "Reaction ignored: no quiz question is currently active"
+        ),
+        quiz::ReactionResult::NotAChoice => info!(
+            %reaction_event_id,
+            %reacted_to,
+            %sender,
+            key,
+            "Reaction ignored: the question has no such answer"
+        ),
+    }
 }

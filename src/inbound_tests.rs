@@ -9,7 +9,7 @@ use mxbot_common::{
         events::AnySyncTimelineEvent, serde::Raw, MilliSecondsSinceUnixEpoch, RoomId,
         TransactionId, UserId,
     },
-    testing::{events, security, sync_timeline, Homeserver},
+    testing::{deliver, events, security, Homeserver},
 };
 
 const QUIZ: &str = "!quiz:example.org";
@@ -36,6 +36,7 @@ struct Quiz {
     server: Homeserver,
     bot: Bot,
     ctx: BotContext,
+    inbound: mxbot_common::dispatch::Inbound,
     store: PathBuf,
 }
 
@@ -95,11 +96,12 @@ async fn quiz_bot() -> Quiz {
         db,
         settings,
     };
-    install_handlers(&bot, &ctx);
+    let inbound = inbound(&bot, &ctx).start().await.unwrap();
     Quiz {
         server,
         bot,
         ctx,
+        inbound,
         store,
     }
 }
@@ -107,14 +109,14 @@ async fn quiz_bot() -> Quiz {
 impl Quiz {
     /// `events` in `room`, one sync, handled.
     async fn deliver(&self, room_id: &str, events: Vec<Raw<AnySyncTimelineEvent>>) {
-        sync_timeline(
+        deliver(
             self.server.server(),
             &self.bot.client,
+            &self.inbound,
             room(room_id),
             events,
         )
         .await;
-        self.server.settle().await;
     }
 
     /// What the bot sent, as (room, first line, relation type), sorted.
@@ -327,4 +329,35 @@ async fn answers_count_on_the_open_question_in_the_quiz_room() {
         ]
     );
     assert_eq!(quiz.sent().await, []);
+}
+
+#[tokio::test]
+async fn a_command_or_tap_the_server_sends_twice_is_taken_once() {
+    let quiz = quiz_bot().await;
+    let asked = || {
+        from(QUIZ, ALICE)
+            .text_msg("!help")
+            .event_id(event_id!("$asked"))
+            .into_raw_sync()
+    };
+    let tap = |key: &str| {
+        from(QUIZ, BOB)
+            .reaction(event_id!("$q"), key)
+            .event_id(event_id!("$tap"))
+            .into_raw_sync()
+    };
+    quiz.deliver(QUIZ, vec![asked(), tap("🇦")]).await;
+    // Bob changed his answer with a second tap in between: the first one again changes
+    // nothing back
+    quiz.deliver(
+        QUIZ,
+        vec![from(QUIZ, BOB)
+            .reaction(event_id!("$q"), "🇩")
+            .event_id(event_id!("$tap-2"))
+            .into_raw_sync()],
+    )
+    .await;
+    quiz.deliver(QUIZ, vec![asked(), tap("🇦")]).await;
+    assert_eq!(quiz.sent().await, [line(QUIZ, HELP, "m.thread")]);
+    assert_eq!(quiz.answers().await, [(BOB.to_owned(), 3, "reaction")]);
 }
