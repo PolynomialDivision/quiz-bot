@@ -38,6 +38,9 @@ mod scheduler;
 mod state;
 mod triviaqa;
 
+#[cfg(test)]
+mod inbound_tests;
+
 use config::Config;
 use state::State;
 
@@ -125,7 +128,6 @@ async fn main() -> Result<()> {
         .start(&config.matrix, &config.security)
         .await?;
     let client = bot.client.clone();
-    let bot_user_id = bot.user_id.clone();
 
     let ctx = BotContext {
         state,
@@ -140,6 +142,33 @@ async fn main() -> Result<()> {
         settings,
     };
 
+    install_handlers(&bot, &ctx);
+
+    // ── Initial sync ──────────────────────────────────────────────────────────
+    bot.initial_sync().await;
+    info!("Initial sync complete");
+    // before the scheduler: a round a restart cut off is ended first
+    interrupted::close_interrupted_rounds(&ctx, &client).await;
+
+    // Rounds up to 10 minutes apart, each a few LLM calls with retries (or
+    // the one-time dataset download).
+    supervise_ticking("question stock", Duration::from_secs(60 * 60), |alive| {
+        triviaqa::keep_stocked(ctx.clone(), alive)
+    });
+    // A round every 20 seconds; the monthly leaderboard post retries for a
+    // few minutes at most.
+    supervise_ticking("quiz scheduler", Duration::from_secs(10 * 60), |alive| {
+        scheduler::run(ctx, client.clone(), alive)
+    });
+
+    bot.run().await
+}
+
+/// The handlers: commands and `!a`–`!d` answers in the quiz room (admin commands in an
+/// admin's direct chat), and 🇦–🇩 reactions on the active question.
+fn install_handlers(bot: &Bot, ctx: &BotContext) {
+    let client = bot.client.clone();
+    let bot_user_id = bot.user_id.clone();
     // ── Message / command handler ─────────────────────────────────────────────
     client.add_event_handler({
         let ctx = ctx.clone();
@@ -304,23 +333,4 @@ async fn main() -> Result<()> {
             }
         }
     });
-
-    // ── Initial sync ──────────────────────────────────────────────────────────
-    bot.initial_sync().await;
-    info!("Initial sync complete");
-    // before the scheduler: a round a restart cut off is ended first
-    interrupted::close_interrupted_rounds(&ctx, &client).await;
-
-    // Rounds up to 10 minutes apart, each a few LLM calls with retries (or
-    // the one-time dataset download).
-    supervise_ticking("question stock", Duration::from_secs(60 * 60), |alive| {
-        triviaqa::keep_stocked(ctx.clone(), alive)
-    });
-    // A round every 20 seconds; the monthly leaderboard post retries for a
-    // few minutes at most.
-    supervise_ticking("quiz scheduler", Duration::from_secs(10 * 60), |alive| {
-        scheduler::run(ctx, client.clone(), alive)
-    });
-
-    bot.run().await
 }
