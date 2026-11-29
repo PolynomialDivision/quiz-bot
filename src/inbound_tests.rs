@@ -6,7 +6,7 @@ use super::*;
 use mxbot_common::{
     matrix_sdk::ruma::{
         event_id, events::room::message::RoomMessageEventContentWithoutRelation,
-        events::AnySyncTimelineEvent, serde::Raw, MilliSecondsSinceUnixEpoch, RoomId,
+        events::AnySyncTimelineEvent, serde::Raw, MilliSecondsSinceUnixEpoch, OwnedEventId, RoomId,
         TransactionId, UserId,
     },
     testing::{deliver, events, security, Homeserver},
@@ -360,4 +360,81 @@ async fn a_command_or_tap_the_server_sends_twice_is_taken_once() {
     quiz.deliver(QUIZ, vec![asked(), tap("🇦")]).await;
     assert_eq!(quiz.sent().await, [line(QUIZ, HELP, "m.thread")]);
     assert_eq!(quiz.answers().await, [(BOB.to_owned(), 3, "reaction")]);
+}
+
+#[tokio::test]
+async fn answers_given_in_a_gap_count_on_the_open_question_once() {
+    use mxbot_common::matrix_sdk::test_utils::mocks::RoomRelationsResponseTemplate;
+    let quiz = quiz_bot().await;
+    let own = quiz.bot.user_id.to_string();
+    let now = u64::from(MilliSecondsSinceUnixEpoch::now().0);
+    let tap = |sender: &str, id: &str, key: &str, ms_ago: u64| {
+        from(QUIZ, sender)
+            .server_ts(now - ms_ago)
+            .reaction(event_id!("$q"), key)
+            .event_id(OwnedEventId::try_from(id).unwrap())
+    };
+    // what the server has on the question, newest first: Alice's in the gap, the bot's own
+    // button, Bob's from before the bot's ledger first started (the image before's business)
+    quiz.server
+        .server()
+        .mock_room_relations()
+        .expect_any_access_token()
+        .match_target_event(event_id!("$q").to_owned())
+        .ok(RoomRelationsResponseTemplate::default().events(vec![
+            tap(ALICE, "$alice-tap", "🇧", 0).into_raw_timeline(),
+            tap(&own, "$own-tap", "🇦", 0).into_raw_timeline(),
+            tap(BOB, "$bob-tap", "🇨", 10 * 60_000).into_raw_timeline(),
+        ]))
+        .mount()
+        .await;
+    mxbot_common::testing::deliver_after_gap(
+        quiz.server.server(),
+        &quiz.bot.client,
+        &quiz.inbound,
+        room(QUIZ),
+        "before-the-gap",
+        vec![],
+    )
+    .await;
+    let answers = || async {
+        let active = quiz.ctx.active_quiz.lock().await;
+        let mut answers: Vec<(String, u8, &'static str, i64)> = active
+            .as_ref()
+            .unwrap()
+            .answers
+            .iter()
+            .map(|(who, r)| {
+                (
+                    who.clone(),
+                    r.choice,
+                    r.source,
+                    r.submitted_at.timestamp_millis(),
+                )
+            })
+            .collect();
+        answers.sort();
+        answers
+    };
+    // counted as the evaluation would have found it: from the server, at the server's time
+    assert_eq!(
+        answers().await,
+        [(ALICE.to_owned(), 1, "reconciled", now as i64)]
+    );
+    // the same tap live and in a second gap: still once, unchanged
+    quiz.deliver(QUIZ, vec![tap(ALICE, "$alice-tap", "🇧", 0).into_raw_sync()])
+        .await;
+    mxbot_common::testing::deliver_after_gap(
+        quiz.server.server(),
+        &quiz.bot.client,
+        &quiz.inbound,
+        room(QUIZ),
+        "again",
+        vec![],
+    )
+    .await;
+    assert_eq!(
+        answers().await,
+        [(ALICE.to_owned(), 1, "reconciled", now as i64)]
+    );
 }

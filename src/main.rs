@@ -2,7 +2,7 @@ use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use mxbot_common::{
-    dispatch::{Event, InboundBuilder, Reaction, Rooms, Said},
+    dispatch::{Event, InboundBuilder, Origin, Reaction, Rooms, Said},
     format::Message,
     matrix_sdk::{
         ruma::{OwnedRoomId, OwnedUserId},
@@ -160,11 +160,22 @@ async fn main() -> Result<()> {
 
 /// What the bot receives (the admin console runs in the pipeline): commands and `!a`–`!d`
 /// answers in the quiz room, an admin's commands in their direct chat, and 🇦–🇩 on the
-/// active question.
+/// active question. Taps on the active question the sync left out (a gap) are read back from
+/// the server; the evaluation still compares with the server's reactions (`reconcile_reactions`).
 fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
-    let (messages, reactions) = (ctx.clone(), ctx.clone());
+    let (messages, reactions, tracked) = (ctx.clone(), ctx.clone(), ctx.clone());
     bot.inbound()
         .rooms(Rooms::only([ctx.room_id.clone()]))
+        .recover_reactions(move |room: OwnedRoomId| {
+            let ctx = tracked.clone();
+            async move {
+                if room != ctx.room_id {
+                    return Vec::new();
+                }
+                let active = ctx.active_quiz.lock().await;
+                active.iter().map(|quiz| quiz.event_id.clone()).collect()
+            }
+        })
         .on_message(move |event: Event, said: Said| {
             let ctx = messages.clone();
             async move { on_message(&ctx, &event, &said).await }
@@ -245,6 +256,18 @@ async fn on_reaction(ctx: &BotContext, event: &Event, reaction: &Reaction) {
     // is logged so a lost answer can be traced.
     let mut aq = ctx.active_quiz.lock().await;
     let result = quiz::apply_reaction(&mut aq, &reacted_to, sender.clone(), choice_index);
+    if event.origin == Origin::Recovered && matches!(result, quiz::ReactionResult::Accepted(_)) {
+        // Read back after a gap: as the evaluation's comparison with the server records it,
+        // at the time the server has, not when it was read back.
+        if let Some(answer) = aq.as_mut().and_then(|quiz| quiz.answers.get_mut(&sender)) {
+            answer.source = "reconciled";
+            if let Some(at) =
+                chrono::DateTime::from_timestamp_millis(i64::from(event.sent_at.get()))
+            {
+                answer.submitted_at = at;
+            }
+        }
+    }
     let reaction_event_id = &event.event_id;
     match result {
         quiz::ReactionResult::Accepted(quiz::AnswerOutcome::New) => info!(
