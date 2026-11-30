@@ -48,6 +48,9 @@ pub struct BotContext {
     pub room_id: OwnedRoomId,
     pub active_quiz: Arc<Mutex<Option<quiz::ActiveQuiz>>>,
     pub quiz_run_lock: Arc<Mutex<()>>,
+    /// The zone of the quiz times and the monthly board: `[schedule] timezone`, else `TZ`, else
+    /// Europe/Berlin (`Zone::or_env`).
+    pub zone: mxbot_common::clock::Zone,
     pub client: Client,
     pub db: Arc<db::Db>,
     /// Admin-switchable knobs (`!admin set question_source triviaqa`).
@@ -86,6 +89,8 @@ async fn main() -> Result<()> {
 
     let config: Config =
         mxbot_common::config::load_toml(&mxbot_common::config::config_path_from_args())?;
+    let zone = mxbot_common::clock::Zone::or_env(config.schedule.timezone)?;
+    info!("Quiz times in {zone}");
     let config = Arc::new(config);
 
     let store_path = mxbot_common::config::store_path_from_env();
@@ -137,6 +142,7 @@ async fn main() -> Result<()> {
         room_id: room_id.clone(),
         active_quiz: Arc::new(Mutex::new(None)),
         quiz_run_lock: Arc::new(Mutex::new(())),
+        zone,
         client: client.clone(),
         db,
         settings,

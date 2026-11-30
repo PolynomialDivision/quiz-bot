@@ -11,9 +11,8 @@ path = "src/main.rs"
 anyhow             = "1"
 base64             = "0.22"
 chrono             = { version = "0.4", features = ["serde"] }
-chrono-tz          = "0.9"
 flate2             = "1"
-mxbot-common       = { git = "https://github.com/PolynomialDivision/mxbot-common" }
+mxbot-common       = { git = "https://github.com/PolynomialDivision/mxbot-common", features = ["schedule"] }
 rand               = "0.8"
 mime               = "0.3"
 reqwest            = { version = "0.13", features = ["json"] }

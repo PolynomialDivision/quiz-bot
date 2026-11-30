@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Datelike, LocalResult, NaiveDate, TimeZone, Utc};
-use chrono_tz::Tz;
+use mxbot_common::clock::Tz;
 use mxbot_common::format::{Message, Text};
 
 use crate::{db::MonthlyLeaderboardEntry, format};
@@ -261,7 +261,7 @@ mod tests {
             year: 2026,
             month: 3,
         };
-        let (start, end) = month.utc_bounds(chrono_tz::Europe::Berlin).unwrap();
+        let (start, end) = month.utc_bounds(Tz::Europe__Berlin).unwrap();
         assert_eq!(start.to_rfc3339(), "2026-02-28T23:00:00+00:00");
         assert_eq!(end.to_rfc3339(), "2026-03-31T22:00:00+00:00");
     }

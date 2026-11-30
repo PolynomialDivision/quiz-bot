@@ -1,7 +1,7 @@
 use anyhow::Result;
 use chrono::Timelike as _;
-use chrono_tz::Tz;
 use matrix_sdk::ruma::OwnedUserId;
+use mxbot_common::clock::Tz;
 use mxbot_common::{
     command::{Commands, Spec},
     format::Text,
@@ -530,7 +530,7 @@ async fn cmd_gameinfo(ctx: &BotContext) -> Result<Option<String>> {
     let mut lines = vec![
         "🧠 **Quiz Bot**".to_owned(),
         String::new(),
-        format!("🕐 Daily at {} · {}", times_str, s.timezone),
+        format!("🕐 Daily at {} · {}", times_str, ctx.zone),
     ];
 
     if !s.reminder_before_secs.is_empty() {
@@ -688,7 +688,7 @@ async fn cmd_schedulequiz(ctx: &BotContext, rest: &str) -> Result<Option<String>
         None => return Ok(Some(format!("❌ Invalid: \"{time_arg}\" · use HH:MM"))),
     };
 
-    let tz: Tz = ctx.config.schedule.timezone;
+    let tz: Tz = ctx.zone.tz();
     let local_now = chrono::Utc::now().with_timezone(&tz);
     let offset = ctx
         .config

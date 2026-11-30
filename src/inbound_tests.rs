@@ -78,6 +78,7 @@ pub(crate) async fn quiz_bot_with(config: &str) -> Quiz {
     let db = Arc::new(db::Db::open(&store.join("quiz.db")).await.unwrap());
     db.migrate().await.unwrap();
     let config: Config = toml::from_str(config).unwrap();
+    let zone = mxbot_common::clock::Zone::or_env(config.schedule.timezone).unwrap();
     let settings = Settings::load(
         store.join("settings.json"),
         config::QuizSettings::from_config(&config),
@@ -97,6 +98,7 @@ pub(crate) async fn quiz_bot_with(config: &str) -> Quiz {
             n_choices: 4,
         }))),
         quiz_run_lock: Arc::new(Mutex::new(())),
+        zone,
         client: bot.client.clone(),
         db,
         settings,

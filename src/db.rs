@@ -1260,6 +1260,20 @@ impl Db {
         .await
     }
 
+    /// Whether the leaderboard of `period` is posted.
+    pub async fn monthly_post_done(&self, period: &str) -> Result<bool> {
+        let period = period.to_owned();
+        self.run(move |conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM monthly_leaderboard_posts
+                               WHERE period = ?1 AND posted_at IS NOT NULL)",
+                params![period],
+                |row| row.get::<_, bool>(0),
+            )?)
+        })
+        .await
+    }
+
     pub async fn complete_monthly_post(&self, period: &str, event_id: &str) -> Result<()> {
         let period = period.to_owned();
         let event_id = event_id.to_owned();

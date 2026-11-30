@@ -6,6 +6,7 @@
 use std::sync::{Arc, Mutex as StdMutex};
 
 use chrono::{DateTime, Utc};
+use mxbot_common::schedule::Rounds;
 use serde_json::{json, Value};
 
 use crate::{
@@ -242,4 +243,23 @@ async fn the_monthly_leaderboard_goes_out_from_one_on_the_first_once_and_is_caug
         .round(utc("2026-12-15T09:00:00Z"))
         .await;
     assert_eq!(boards(&quiz).await, ["🏆 November · 0 Qs:"]);
+}
+
+#[tokio::test]
+async fn a_one_time_quiz_whose_first_reminder_falls_in_the_spring_gap_starts_at_three() {
+    // 2027-03-28: 02:00 CET jumps to 03:00 CEST; a quiz at 03:00 starts five minutes before,
+    // at 02:55, which does not exist: at 03:00 CEST (01:00 UTC).
+    let quiz = with_state(json!({
+        "last_quiz_dates": {"12:00": "2027-03-28", "20:00": "2027-03-28"},
+        "scheduled_once": [{"quiz_time": "03:00", "date": "2027-03-28"}]
+    }))
+    .await;
+    posted(&quiz, "2027-02").await;
+    let started = Started::default();
+    let mut scheduler = scheduler_of(&quiz, &started);
+    scheduler.round(utc("2027-03-28T00:59:00Z")).await;
+    assert!(started.games().is_empty());
+    scheduler.round(utc("2027-03-28T01:00:00Z")).await;
+    scheduler.round(utc("2027-03-28T01:01:00Z")).await;
+    assert_eq!(started.games(), ["once"]);
 }

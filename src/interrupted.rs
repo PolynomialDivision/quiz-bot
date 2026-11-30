@@ -189,6 +189,7 @@ mod tests {
             room_id: room_id!("!room:example.org").to_owned(),
             active_quiz: Arc::new(Mutex::new(None)),
             quiz_run_lock: Arc::new(Mutex::new(())),
+            zone: mxbot_common::clock::Zone::DEFAULT,
             client: client.clone(),
             db,
             settings,

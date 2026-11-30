@@ -8,7 +8,6 @@ use mxbot_common::{
 use std::{collections::HashMap, sync::Arc};
 
 use anyhow::Context;
-use chrono_tz::Tz;
 use matrix_sdk::{
     ruma::{
         events::room::{
@@ -19,6 +18,7 @@ use matrix_sdk::{
     },
     Client, Room,
 };
+use mxbot_common::clock::Tz;
 use rand::seq::SliceRandom;
 use tracing::{error, info, warn};
 
@@ -536,7 +536,7 @@ pub async fn start_quiz(
             triggered_by: &triggered_by,
             config_answer_timeout: timeout as i32,
             config_questions_per_round: n_questions as i32,
-            config_timezone: ctx.config.schedule.timezone.name(),
+            config_timezone: ctx.zone.name(),
             config_category_id: ctx.config.trivia.category.map(|c| c as i32),
             config_difficulty: ctx.config.trivia.difficulty.as_deref(),
         })
@@ -921,7 +921,7 @@ pub(crate) async fn post_round_summary(
     first_line: String,
     questions_asked: u32,
 ) {
-    let tz: Tz = ctx.config.schedule.timezone;
+    let tz: Tz = ctx.zone.tz();
     let local_date = chrono::Utc::now().with_timezone(&tz).date_naive();
     let leaderboard_month = crate::leaderboard::YearMonth::containing(local_date);
     let mut summary_lines = vec![first_line];

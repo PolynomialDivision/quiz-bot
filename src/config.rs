@@ -1,5 +1,6 @@
+use mxbot_common::clock::Zone;
 pub use mxbot_common::config::{MatrixConfig, SecurityConfig, TimeOfDay};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize)]
 pub struct Config {
@@ -39,13 +40,11 @@ pub struct ScheduleConfig {
         deserialize_with = "deserialize_reminders"
     )]
     pub reminder_before_secs: Vec<u64>,
-    /// IANA timezone used for quiz scheduling (e.g. "Europe/Berlin").
-    /// Default: UTC. An unknown name is refused at startup.
-    #[serde(
-        default = "default_timezone",
-        deserialize_with = "deserialize_timezone"
-    )]
-    pub timezone: chrono_tz::Tz,
+    /// IANA timezone of the quiz times and the monthly leaderboard (e.g. "Europe/Berlin").
+    /// Unset: the fleet's rule (`mxbot_common::clock::Zone::or_env`: `TZ`, else
+    /// Europe/Berlin). An unknown name is refused at startup.
+    #[serde(default)]
+    pub timezone: Option<Zone>,
 }
 
 impl ScheduleConfig {
@@ -98,21 +97,6 @@ where
         }
     }
     d.deserialize_any(V)
-}
-fn default_timezone() -> chrono_tz::Tz {
-    chrono_tz::UTC
-}
-
-/// An IANA timezone name such as "Europe/Berlin".
-fn deserialize_timezone<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<chrono_tz::Tz, D::Error> {
-    let name = String::deserialize(deserializer)?;
-    name.trim().parse().map_err(|_| {
-        serde::de::Error::custom(format!(
-            "unknown timezone {name:?} (expected an IANA name such as \"Europe/Berlin\")"
-        ))
-    })
 }
 
 #[derive(Deserialize)]
@@ -321,7 +305,7 @@ mod tests {
         let config: Config = toml::from_str(include_str!("../tests/deployed.config.toml")).unwrap();
         let s = &config.schedule;
         assert_eq!(s.quiz_times, [TimeOfDay::new(12, 0), TimeOfDay::new(20, 0)]);
-        assert_eq!(s.timezone, chrono_tz::Europe::Berlin);
+        assert_eq!(s.timezone, Some(Zone::DEFAULT));
         assert_eq!(s.reminder_before_secs, [300, 60]);
         assert!(config.trivia.triviaqa.enabled);
         config.security.validate().unwrap();
@@ -335,7 +319,8 @@ mod tests {
     fn quiz_times_and_timezone_are_checked_at_load() {
         let s = schedule("quiz_times = [\"12:00\", \"8:30\"]").unwrap();
         assert_eq!(s.quiz_times, [TimeOfDay::new(12, 0), TimeOfDay::new(8, 30)]);
-        assert_eq!(s.timezone, chrono_tz::UTC);
+        // Unset: the fleet's rule decides at startup (TZ, else Europe/Berlin).
+        assert_eq!(s.timezone, None);
         for bad in ["24:00", "12:60", "noon", "12", ""] {
             let Err(e) = schedule(&format!("quiz_times = [\"12:00\", \"{bad}\"]")) else {
                 panic!("{bad} was accepted");
@@ -345,7 +330,7 @@ mod tests {
         let Err(e) = schedule("quiz_times = []\ntimezone = \"Europe/Berln\"") else {
             panic!("a misspelt timezone was accepted");
         };
-        assert!(e.to_string().contains("unknown timezone"), "{e}");
+        assert!(e.to_string().contains("not an IANA time zone"), "{e}");
         assert_eq!(ScheduleConfig::parse_quiz_time(" 9:05 "), Some((9, 5)));
         assert_eq!(ScheduleConfig::parse_quiz_time("9"), None);
     }

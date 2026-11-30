@@ -1404,6 +1404,7 @@ mod token_tests {
             room_id: <&RoomId>::try_from("!room:example.org").unwrap().to_owned(),
             active_quiz: Arc::new(TokioMutex::new(None)),
             quiz_run_lock: Arc::new(TokioMutex::new(())),
+            zone: mxbot_common::clock::Zone::DEFAULT,
             client,
             db,
             settings,
