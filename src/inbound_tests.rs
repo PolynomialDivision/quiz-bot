@@ -32,12 +32,12 @@ const CONFIG: &str = r#"
     quiz_times = ["12:00"]
 "#;
 
-struct Quiz {
-    server: Homeserver,
-    bot: Bot,
-    ctx: BotContext,
+pub(crate) struct Quiz {
+    pub(crate) server: Homeserver,
+    pub(crate) bot: Bot,
+    pub(crate) ctx: BotContext,
     inbound: mxbot_common::dispatch::Inbound,
-    store: PathBuf,
+    pub(crate) store: PathBuf,
 }
 
 impl Drop for Quiz {
@@ -53,6 +53,11 @@ fn room(id: &str) -> &RoomId {
 /// The bot in the quiz room, another room and an admin's direct chat, a question `$q` open
 /// with four answers, receiving as `main` does.
 async fn quiz_bot() -> Quiz {
+    quiz_bot_with(CONFIG).await
+}
+
+/// [`quiz_bot`] with `config` as its config file.
+pub(crate) async fn quiz_bot_with(config: &str) -> Quiz {
     let server = Homeserver::new().await;
     let store = std::env::temp_dir().join(format!("quiz-inbound-{}", TransactionId::new()));
     let bot = server
@@ -72,7 +77,7 @@ async fn quiz_bot() -> Quiz {
     server.accept_sends().await;
     let db = Arc::new(db::Db::open(&store.join("quiz.db")).await.unwrap());
     db.migrate().await.unwrap();
-    let config: Config = toml::from_str(CONFIG).unwrap();
+    let config: Config = toml::from_str(config).unwrap();
     let settings = Settings::load(
         store.join("settings.json"),
         config::QuizSettings::from_config(&config),

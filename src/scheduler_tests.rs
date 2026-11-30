@@ -1,0 +1,245 @@
+//! When the scheduler starts which quiz and posts the monthly leaderboard, with the state file
+//! and the database as the bot leaves them: the deployed config (12:00 and 20:00 in Berlin,
+//! reminders five and one minute before: the rounds start at 11:55 and 19:55, 10:55 and 18:55
+//! UTC in winter), over restarts and times the bot was down.
+
+use std::sync::{Arc, Mutex as StdMutex};
+
+use chrono::{DateTime, Utc};
+use serde_json::{json, Value};
+
+use crate::{
+    inbound_tests::{quiz_bot_with, Quiz},
+    scheduler::{Game, Scheduler, Start},
+    state::State,
+};
+
+const DEPLOYED: &str = include_str!("../tests/deployed.config.toml");
+
+/// The quizzes started, as "slot 12:00" or "once".
+#[derive(Clone, Default)]
+struct Started(Arc<StdMutex<Vec<String>>>);
+
+impl Started {
+    fn games(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl Start for Started {
+    async fn start(&mut self, game: Game) {
+        let line = match game {
+            Game::Slot(slot) => format!("slot {slot}"),
+            Game::Once => "once".to_owned(),
+        };
+        self.0.lock().unwrap().push(line);
+    }
+}
+
+fn utc(s: &str) -> DateTime<Utc> {
+    s.parse().unwrap()
+}
+
+/// The bot (deployed config) with `file` as its state.json, read as `main` reads it.
+async fn with_state(file: Value) -> Quiz {
+    let quiz = quiz_bot_with(DEPLOYED).await;
+    std::fs::create_dir_all(&quiz.store).unwrap();
+    std::fs::write(&quiz.ctx.state_path, file.to_string()).unwrap();
+    restart(&quiz).await;
+    quiz
+}
+
+/// A restart: the state as the file has it.
+async fn restart(quiz: &Quiz) {
+    *quiz.ctx.state.lock().await = State::load(&quiz.ctx.state_path).await.unwrap();
+}
+
+fn scheduler_of(quiz: &Quiz, started: &Started) -> Scheduler<Started> {
+    Scheduler::new(quiz.ctx.clone(), quiz.bot.client.clone(), started.clone())
+}
+
+/// The state file as JSON.
+fn file(quiz: &Quiz) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(&quiz.ctx.state_path).unwrap()).unwrap()
+}
+
+/// The monthly leaderboards the bot posted: their first lines.
+async fn boards(quiz: &Quiz) -> Vec<String> {
+    quiz.server
+        .sent()
+        .await
+        .into_iter()
+        .map(|sent| sent.first_line().to_owned())
+        .filter(|line| line.contains("🏆"))
+        .collect()
+}
+
+/// A month whose leaderboard is posted, as the database has it.
+async fn posted(quiz: &Quiz, period: &str) {
+    let txn = format!("quiz-monthly-leaderboard-{period}");
+    assert!(quiz
+        .ctx
+        .db
+        .try_claim_monthly_post(period, &txn)
+        .await
+        .unwrap());
+    quiz.ctx
+        .db
+        .complete_monthly_post(period, "$board")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_daily_quizzes_start_at_their_first_reminder_once_also_across_a_restart() {
+    let quiz = with_state(json!({
+        "last_quiz_dates": {"12:00": "2026-11-30", "20:00": "2026-11-30"},
+        "scheduled_once": [],
+        "opentdb_token": "token"
+    }))
+    .await;
+    posted(&quiz, "2026-11").await;
+    let started = Started::default();
+    let mut scheduler = scheduler_of(&quiz, &started);
+    scheduler.round(utc("2026-12-01T10:54:59Z")).await;
+    assert!(started.games().is_empty());
+    scheduler.round(utc("2026-12-01T10:55:00Z")).await;
+    assert_eq!(started.games(), ["slot 12:00"]);
+    // Recorded before the round runs, in the file's own shape.
+    let saved = file(&quiz);
+    assert_eq!(
+        saved["last_quiz_dates"],
+        json!({"12:00": "2026-12-01", "20:00": "2026-11-30"})
+    );
+    assert_eq!(saved["opentdb_token"], "token");
+    scheduler.round(utc("2026-12-01T10:55:20Z")).await;
+    // A restart in the middle of the day starts nothing again.
+    restart(&quiz).await;
+    let mut restarted = scheduler_of(&quiz, &started);
+    restarted.round(utc("2026-12-01T10:56:00Z")).await;
+    restarted.round(utc("2026-12-01T15:00:00Z")).await;
+    assert_eq!(started.games(), ["slot 12:00"]);
+    restarted.round(utc("2026-12-01T18:55:00Z")).await;
+    assert_eq!(started.games(), ["slot 12:00", "slot 20:00"]);
+    assert!(
+        boards(&quiz).await.is_empty(),
+        "November's is posted already"
+    );
+}
+
+#[tokio::test]
+async fn a_quiz_missed_while_down_starts_within_five_minutes_and_not_later() {
+    let state = json!({"last_quiz_dates": {"12:00": "2026-11-30"}});
+    let quiz = with_state(state.clone()).await;
+    posted(&quiz, "2026-11").await;
+    let started = Started::default();
+    scheduler_of(&quiz, &started)
+        .round(utc("2026-12-01T10:59:59Z"))
+        .await;
+    assert_eq!(started.games(), ["slot 12:00"]);
+    // Five minutes after it: not that day, nothing recorded for it.
+    let quiz = with_state(state).await;
+    posted(&quiz, "2026-11").await;
+    let started = Started::default();
+    let mut late = scheduler_of(&quiz, &started);
+    late.round(utc("2026-12-01T11:00:00Z")).await;
+    late.round(utc("2026-12-01T12:00:00Z")).await;
+    assert!(started.games().is_empty());
+    assert_eq!(
+        quiz.ctx.state.lock().await.last_quiz_dates["12:00"].to_string(),
+        "2026-11-30"
+    );
+}
+
+#[tokio::test]
+async fn a_quiz_due_while_one_runs_waits_and_starts_once_it_ended() {
+    let quiz = with_state(json!({})).await;
+    posted(&quiz, "2026-11").await;
+    let running = quiz.ctx.quiz_run_lock.clone().lock_owned().await;
+    let started = Started::default();
+    let mut scheduler = scheduler_of(&quiz, &started);
+    scheduler.round(utc("2026-12-01T10:55:00Z")).await;
+    assert!(started.games().is_empty());
+    assert!(quiz.ctx.state.lock().await.last_quiz_dates.is_empty());
+    drop(running);
+    scheduler.round(utc("2026-12-01T10:57:00Z")).await;
+    assert_eq!(started.games(), ["slot 12:00"]);
+}
+
+#[tokio::test]
+async fn a_one_time_quiz_starts_once_and_one_missed_or_crowded_out_is_dropped() {
+    let quiz = with_state(json!({
+        "last_quiz_dates": {"12:00": "2026-12-01", "20:00": "2026-12-01"},
+        "scheduled_once": [
+            {"quiz_time": "15:00", "date": "2026-12-01"},
+            {"quiz_time": "09:00", "date": "2026-11-30"},
+            {"quiz_time": "17:00", "date": "2026-12-01"}
+        ]
+    }))
+    .await;
+    posted(&quiz, "2026-11").await;
+    let started = Started::default();
+    let mut scheduler = scheduler_of(&quiz, &started);
+    let times = |quiz: &Quiz| {
+        file(quiz)["scheduled_once"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                format!(
+                    "{} {}",
+                    e["date"].as_str().unwrap(),
+                    e["quiz_time"].as_str().unwrap()
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    // Yesterday's is gone; 15:00 starts at 14:55 (13:55 UTC), once, off the list.
+    scheduler.round(utc("2026-12-01T13:54:59Z")).await;
+    assert!(started.games().is_empty());
+    assert_eq!(times(&quiz), ["2026-12-01 15:00", "2026-12-01 17:00"]);
+    scheduler.round(utc("2026-12-01T13:55:00Z")).await;
+    scheduler.round(utc("2026-12-01T13:56:00Z")).await;
+    assert_eq!(started.games(), ["once"]);
+    assert_eq!(times(&quiz), ["2026-12-01 17:00"]);
+    // 17:00 while a quiz runs: off the list and dropped.
+    let running = quiz.ctx.quiz_run_lock.clone().lock_owned().await;
+    scheduler.round(utc("2026-12-01T15:55:00Z")).await;
+    drop(running);
+    scheduler.round(utc("2026-12-01T15:56:00Z")).await;
+    assert_eq!(started.games(), ["once"]);
+    assert!(times(&quiz).is_empty());
+}
+
+#[tokio::test]
+async fn the_monthly_leaderboard_goes_out_from_one_on_the_first_once_and_is_caught_up() {
+    let quiz = with_state(json!({
+        "last_quiz_dates": {"12:00": "2026-12-01", "20:00": "2026-12-01"}
+    }))
+    .await;
+    posted(&quiz, "2026-10").await;
+    let started = Started::default();
+    let mut scheduler = scheduler_of(&quiz, &started);
+    // 00:59 on the first in Berlin: quizzes of the last evening may still run.
+    scheduler.round(utc("2026-11-30T23:59:00Z")).await;
+    assert!(boards(&quiz).await.is_empty());
+    scheduler.round(utc("2026-12-01T00:00:00Z")).await;
+    assert_eq!(boards(&quiz).await, ["🏆 November · 0 Qs:"]);
+    scheduler.round(utc("2026-12-01T00:00:20Z")).await;
+    // A restart later that day posts no second one.
+    restart(&quiz).await;
+    scheduler_of(&quiz, &started)
+        .round(utc("2026-12-01T09:00:00Z"))
+        .await;
+    assert_eq!(boards(&quiz).await.len(), 1);
+
+    // Down over the whole first: posted when it is back, any day of the month.
+    let quiz = with_state(json!({
+        "last_quiz_dates": {"12:00": "2026-12-15", "20:00": "2026-12-15"}
+    }))
+    .await;
+    scheduler_of(&quiz, &started)
+        .round(utc("2026-12-15T09:00:00Z"))
+        .await;
+    assert_eq!(boards(&quiz).await, ["🏆 November · 0 Qs:"]);
+}

@@ -1,10 +1,74 @@
-use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
+use std::future::Future;
+
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Timelike, Utc};
 use chrono_tz::Tz;
 use matrix_sdk::Client;
 use mxbot_common::{matrix_sdk, supervise::Alive};
 use tracing::{error, info, warn};
 
 use crate::{config::ScheduleConfig, state::ScheduledOnce, BotContext};
+
+/// A round the scheduler starts.
+pub(crate) enum Game {
+    /// The daily quiz of this slot ("HH:MM").
+    Slot(String),
+    /// A one-time quiz (`!schedulequiz`).
+    Once,
+}
+
+/// How the scheduler starts a round: [`Spawn`] in the bot, a recorder in tests.
+pub(crate) trait Start {
+    fn start(&mut self, game: Game) -> impl Future<Output = ()>;
+}
+
+/// Starts the round as a task of its own.
+pub(crate) struct Spawn {
+    pub(crate) ctx: BotContext,
+    pub(crate) client: Client,
+}
+
+impl Start for Spawn {
+    async fn start(&mut self, game: Game) {
+        let (ctx, client) = (self.ctx.clone(), self.client.clone());
+        match game {
+            Game::Slot(slot) => tokio::spawn(async move {
+                if let Err(e) = crate::quiz::start_quiz(ctx, client, false, Some(slot), None).await
+                {
+                    error!("Quiz error: {e}");
+                }
+            }),
+            // skip_reminder = false → full reminder flow; slot_key = None → no last_quiz_dates entry.
+            Game::Once => tokio::spawn(async move {
+                if let Err(e) = crate::quiz::start_quiz(ctx, client, false, None, None).await {
+                    error!("One-time quiz error: {e}");
+                }
+            }),
+        };
+    }
+}
+
+/// The scheduler of the daily and the one-time quizzes and the monthly leaderboard: one round
+/// at a time of one's choice.
+#[cfg(test)]
+pub(crate) struct Scheduler<S> {
+    ctx: BotContext,
+    client: Client,
+    start: S,
+}
+
+#[cfg(test)]
+impl<S: Start> Scheduler<S> {
+    pub(crate) fn new(ctx: BotContext, client: Client, start: S) -> Self {
+        Self { ctx, client, start }
+    }
+
+    /// One round at `now`.
+    pub(crate) async fn round(&mut self, now: DateTime<Utc>) {
+        tick(&self.ctx, &self.client, now, &mut self.start)
+            .await
+            .unwrap();
+    }
+}
 
 /// How long after its fire moment a slot may still start. The scheduler
 /// fires once the moment has passed rather than only in its exact minute,
@@ -19,10 +83,14 @@ pub async fn run(ctx: BotContext, client: Client, alive: Alive) {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // For the status file: a round should succeed every 20 seconds.
     alive.expect_every(std::time::Duration::from_secs(20));
+    let mut spawn = Spawn {
+        ctx: ctx.clone(),
+        client: client.clone(),
+    };
     loop {
         interval.tick().await;
         alive.tick();
-        match tick(&ctx, &client).await {
+        match tick(&ctx, &client, Utc::now(), &mut spawn).await {
             Ok(true) => alive.ok(),
             Ok(false) => alive.idle(),
             Err(e) => {
@@ -99,10 +167,15 @@ fn due_fire_date(now: NaiveDateTime, fire_secs: i64) -> Option<NaiveDate> {
         })
 }
 
-/// One scheduler round; `true` when it started a quiz.
-async fn tick(ctx: &BotContext, client: &Client) -> anyhow::Result<bool> {
+/// One scheduler round at `now`; `true` when it started a quiz.
+async fn tick(
+    ctx: &BotContext,
+    client: &Client,
+    now: DateTime<Utc>,
+    start: &mut impl Start,
+) -> anyhow::Result<bool> {
     let tz: Tz = ctx.config.schedule.timezone;
-    let local_now = chrono::Utc::now().with_timezone(&tz);
+    let local_now = now.with_timezone(&tz);
     let local_date = local_now.date_naive();
     let now = local_now.naive_local();
     let offset = max_reminder(ctx);
@@ -151,15 +224,8 @@ async fn tick(ctx: &BotContext, client: &Client) -> anyhow::Result<bool> {
             "Scheduled quiz firing for slot {time_str} (fire at {}, quiz at {qh}:{qm:02})",
             fire_moment(fire_date, fire_secs).format("%H:%M"),
         );
-        let ctx2 = ctx.clone();
-        let client2 = client.clone();
-        let slot = time_str.clone();
         started = true;
-        tokio::spawn(async move {
-            if let Err(e) = crate::quiz::start_quiz(ctx2, client2, false, Some(slot), None).await {
-                error!("Quiz error: {e}");
-            }
-        });
+        start.start(Game::Slot(time_str.clone())).await;
     }
 
     // ── One-time quizzes (!schedulequiz) ─────────────────────────────────────
@@ -203,14 +269,7 @@ async fn tick(ctx: &BotContext, client: &Client) -> anyhow::Result<bool> {
 
         info!("One-time quiz firing for {}", entry.quiz_time);
         started = true;
-        let ctx2 = ctx.clone();
-        let client2 = client.clone();
-        tokio::spawn(async move {
-            // skip_reminder = false → full reminder flow; slot_key = None → no last_quiz_dates entry.
-            if let Err(e) = crate::quiz::start_quiz(ctx2, client2, false, None, None).await {
-                error!("One-time quiz error: {e}");
-            }
-        });
+        start.start(Game::Once).await;
     }
 
     // Let quizzes crossing midnight finish before freezing the previous month.

@@ -33,6 +33,8 @@ mod triviaqa;
 
 #[cfg(test)]
 mod inbound_tests;
+#[cfg(test)]
+mod scheduler_tests;
 
 use config::Config;
 use state::State;
