@@ -438,3 +438,226 @@ async fn answers_given_in_a_gap_count_on_the_open_question_once() {
         [(ALICE.to_owned(), 1, "reconciled", now as i64)]
     );
 }
+
+/// What each spelling of a command gets (first line and relation of each message the bot
+/// sends, the answer it counts), from a resident and an admin in the quiz room and from the
+/// admin in their direct chat, through the pipeline. Commands that would start a round or reach
+/// a question source are asked only by the resident (refused).
+#[tokio::test]
+async fn every_command_and_its_misspellings_get_the_same_answer() {
+    let quiz = quiz_bot().await;
+    let everyone: &[&str] = &[
+        "!scores",
+        "!SCORES",
+        "!Leaderboard",
+        "!scores extra words",
+        "  !scores  ",
+        "!scores\tnow",
+        "!mystats",
+        "!categories",
+        "!catconfig",
+        "!gameinfo",
+        "!fastest",
+        "!help",
+        "!HELP me",
+        "!startquiz bogus",
+        "!startquiz  BOGUS  x",
+        "!triviaqa",
+        "!triviaqa status",
+        "!TriviaQA sample",
+        "!triviaqa bogus",
+        "!resetstats",
+        "!resetstats Confirm",
+        "!schedulequiz",
+        "!schedulequiz 25:99",
+        "!schedulequiz \"25:99\"",
+        "!cancelquiz",
+        "!cancelquiz 12:00",
+        "!a",
+        "!A",
+        " !b ",
+        "!c x",
+        "!d",
+        "!e",
+        "!a\n",
+        "!aa",
+        "> <@a:x> q\n\n!a",
+        "> <@a:x> q\n\n!scores",
+        "!unknown",
+        "!",
+        "scores",
+        "!scoresx",
+    ];
+    let residents_only: &[&str] = &[
+        "!startquiz",
+        "!STARTQUIZ",
+        "!prefetch",
+        "!triviaqa classify",
+    ];
+    let mut got = Vec::new();
+    let mut n = 0;
+    let askers = [
+        ("resident", QUIZ, ALICE),
+        ("admin", QUIZ, ADMIN),
+        ("console", ADMIN_DM, ADMIN),
+    ];
+    for (body, askers) in everyone
+        .iter()
+        .map(|body| (body, &askers[..]))
+        .chain(residents_only.iter().map(|body| (body, &askers[..1])))
+    {
+        for (who, room_id, sender) in askers {
+            n += 1;
+            let before = quiz.server.sent().await.len();
+            quiz.deliver(
+                room_id,
+                vec![from(room_id, sender)
+                    .text_msg(*body)
+                    .event_id(OwnedEventId::try_from(format!("$c{n}")).unwrap())
+                    .into_raw_sync()],
+            )
+            .await;
+            let sent = quiz.server.sent().await;
+            let answer = sent[before..]
+                .iter()
+                .map(|s| format!("{} ({})", s.first_line(), s.rel_type().unwrap_or("-")))
+                .collect::<Vec<_>>()
+                .join(" | ");
+            let counted = {
+                let mut active = quiz.ctx.active_quiz.lock().await;
+                let answers = &mut active.as_mut().unwrap().answers;
+                let counted = answers.get(*sender).map(|r| r.choice);
+                answers.clear();
+                counted
+            };
+            got.push(format!("{who} {body:?} => {answer} counted {counted:?}"));
+        }
+    }
+    let want: &[&str] = &[
+        r##"resident "!scores" => 🤷 No scores yet. (m.thread) counted None"##,
+        r##"admin "!scores" => 🤷 No scores yet. (m.thread) counted None"##,
+        r##"console "!scores" => 🤷 No scores yet. (-) counted None"##,
+        r##"resident "!SCORES" => 🤷 No scores yet. (m.thread) counted None"##,
+        r##"admin "!SCORES" => 🤷 No scores yet. (m.thread) counted None"##,
+        r##"console "!SCORES" => 🤷 No scores yet. (-) counted None"##,
+        r##"resident "!Leaderboard" => 🤷 No scores yet. (m.thread) counted None"##,
+        r##"admin "!Leaderboard" => 🤷 No scores yet. (m.thread) counted None"##,
+        r##"console "!Leaderboard" => 🤷 No scores yet. (-) counted None"##,
+        r##"resident "!scores extra words" => 🤷 No scores yet. (m.thread) counted None"##,
+        r##"admin "!scores extra words" => 🤷 No scores yet. (m.thread) counted None"##,
+        r##"console "!scores extra words" => 🤷 No scores yet. (-) counted None"##,
+        r##"resident "  !scores  " => 🤷 No scores yet. (m.thread) counted None"##,
+        r##"admin "  !scores  " => 🤷 No scores yet. (m.thread) counted None"##,
+        r##"console "  !scores  " => 🤷 No scores yet. (-) counted None"##,
+        r##"resident "!scores\tnow" => 🤷 No scores yet. (m.thread) counted None"##,
+        r##"admin "!scores\tnow" => 🤷 No scores yet. (m.thread) counted None"##,
+        r##"console "!scores\tnow" => 🤷 No scores yet. (-) counted None"##,
+        r##"resident "!mystats" => 🤷 You haven't answered any quiz questions yet. (m.thread) counted None"##,
+        r##"admin "!mystats" => 🤷 You haven't answered any quiz questions yet. (m.thread) counted None"##,
+        r##"console "!mystats" => 🤷 You haven't answered any quiz questions yet. (-) counted None"##,
+        r##"resident "!categories" => 🤷 No questions asked yet. (m.thread) counted None"##,
+        r##"admin "!categories" => 🤷 No questions asked yet. (m.thread) counted None"##,
+        r##"console "!categories" => 🤷 No questions asked yet. (-) counted None"##,
+        r##"resident "!catconfig" => 📚 Categories (m.thread) counted None"##,
+        r##"admin "!catconfig" => 📚 Categories (m.thread) counted None"##,
+        r##"console "!catconfig" => 📚 Categories (-) counted None"##,
+        r##"resident "!gameinfo" => 🧠 Quiz Bot (m.thread) counted None"##,
+        r##"admin "!gameinfo" => 🧠 Quiz Bot (m.thread) counted None"##,
+        r##"console "!gameinfo" => 🧠 Quiz Bot (-) counted None"##,
+        r##"resident "!fastest" => ⏳ Not enough data yet. (m.thread) counted None"##,
+        r##"admin "!fastest" => ⏳ Not enough data yet. (m.thread) counted None"##,
+        r##"console "!fastest" => ⏳ Not enough data yet. (-) counted None"##,
+        r##"resident "!help" => 🧠 Quiz Bot (m.thread) counted None"##,
+        r##"admin "!help" => 🧠 Quiz Bot (m.thread) counted None"##,
+        r##"console "!help" => 🧠 Quiz Bot (-) counted None"##,
+        r##"resident "!HELP me" => 🧠 Quiz Bot (m.thread) counted None"##,
+        r##"admin "!HELP me" => 🧠 Quiz Bot (m.thread) counted None"##,
+        r##"console "!HELP me" => 🧠 Quiz Bot (-) counted None"##,
+        r##"resident "!startquiz bogus" => ⛔ Only admins can do that. (m.thread) counted None"##,
+        r##"admin "!startquiz bogus" => 💡 Usage: !startquiz [triviaqa|opentdb|mixed] (m.thread) counted None"##,
+        r##"console "!startquiz bogus" => 💡 Usage: !startquiz [triviaqa|opentdb|mixed] (-) counted None"##,
+        r##"resident "!startquiz  BOGUS  x" => ⛔ Only admins can do that. (m.thread) counted None"##,
+        r##"admin "!startquiz  BOGUS  x" => 💡 Usage: !startquiz [triviaqa|opentdb|mixed] (m.thread) counted None"##,
+        r##"console "!startquiz  BOGUS  x" => 💡 Usage: !startquiz [triviaqa|opentdb|mixed] (-) counted None"##,
+        r##"resident "!triviaqa" => ⛔ Only admins can do that. (m.thread) counted None"##,
+        r##"admin "!triviaqa" => 🤖 TriviaQA (m.thread) counted None"##,
+        r##"console "!triviaqa" => 🤖 TriviaQA (-) counted None"##,
+        r##"resident "!triviaqa status" => ⛔ Only admins can do that. (m.thread) counted None"##,
+        r##"admin "!triviaqa status" => 🤖 TriviaQA (m.thread) counted None"##,
+        r##"console "!triviaqa status" => 🤖 TriviaQA (-) counted None"##,
+        r##"resident "!TriviaQA sample" => ⛔ Only admins can do that. (m.thread) counted None"##,
+        r##"admin "!TriviaQA sample" => ⏳ No ready TriviaQA question yet. (m.thread) counted None"##,
+        r##"console "!TriviaQA sample" => ⏳ No ready TriviaQA question yet. (-) counted None"##,
+        r##"resident "!triviaqa bogus" => ⛔ Only admins can do that. (m.thread) counted None"##,
+        r##"admin "!triviaqa bogus" => 💡 Usage: !triviaqa [status] | sample [group] | classify [n] | reject <id> (m.thread) counted None"##,
+        r##"console "!triviaqa bogus" => 💡 Usage: !triviaqa [status] | sample [group] | classify [n] | reject <id> (-) counted None"##,
+        r##"resident "!resetstats" => ⛔ Only admins can do that. (m.thread) counted None"##,
+        r##"admin "!resetstats" => ⚠️ Deletes ALL history: rounds, questions, answers, scores. (m.thread) counted None"##,
+        r##"console "!resetstats" => ⚠️ Deletes ALL history: rounds, questions, answers, scores. (-) counted None"##,
+        r##"resident "!resetstats Confirm" => ⛔ Only admins can do that. (m.thread) counted None"##,
+        r##"admin "!resetstats Confirm" => ⚠️ Deletes ALL history: rounds, questions, answers, scores. (m.thread) counted None"##,
+        r##"console "!resetstats Confirm" => ⚠️ Deletes ALL history: rounds, questions, answers, scores. (-) counted None"##,
+        r##"resident "!schedulequiz" => ⛔ Only admins can do that. (m.thread) counted None"##,
+        r##"admin "!schedulequiz" => No quizzes scheduled. (m.thread) counted None"##,
+        r##"console "!schedulequiz" => No quizzes scheduled. (-) counted None"##,
+        r##"resident "!schedulequiz 25:99" => ⛔ Only admins can do that. (m.thread) counted None"##,
+        r##"admin "!schedulequiz 25:99" => ❌ Invalid: "25:99" · use HH:MM (m.thread) counted None"##,
+        r##"console "!schedulequiz 25:99" => ❌ Invalid: "25:99" · use HH:MM (-) counted None"##,
+        r##"resident "!schedulequiz \"25:99\"" => ⛔ Only admins can do that. (m.thread) counted None"##,
+        r##"admin "!schedulequiz \"25:99\"" => ❌ Invalid: "25:99" · use HH:MM (m.thread) counted None"##,
+        r##"console "!schedulequiz \"25:99\"" => ❌ Invalid: "25:99" · use HH:MM (-) counted None"##,
+        r##"resident "!cancelquiz" => ⛔ Only admins can do that. (m.thread) counted None"##,
+        r##"admin "!cancelquiz" => Usage: !cancelquiz HH:MM (m.thread) counted None"##,
+        r##"console "!cancelquiz" => Usage: !cancelquiz HH:MM (-) counted None"##,
+        r##"resident "!cancelquiz 12:00" => ⛔ Only admins can do that. (m.thread) counted None"##,
+        r##"admin "!cancelquiz 12:00" => ⚠️ No quiz scheduled for 12:00. (m.thread) counted None"##,
+        r##"console "!cancelquiz 12:00" => ⚠️ No quiz scheduled for 12:00. (-) counted None"##,
+        r##"resident "!a" =>  counted Some(0)"##,
+        r##"admin "!a" =>  counted Some(0)"##,
+        r##"console "!a" =>  counted None"##,
+        r##"resident "!A" =>  counted Some(0)"##,
+        r##"admin "!A" =>  counted Some(0)"##,
+        r##"console "!A" =>  counted None"##,
+        r##"resident " !b " =>  counted Some(1)"##,
+        r##"admin " !b " =>  counted Some(1)"##,
+        r##"console " !b " =>  counted None"##,
+        r##"resident "!c x" =>  counted None"##,
+        r##"admin "!c x" =>  counted None"##,
+        r##"console "!c x" =>  counted None"##,
+        r##"resident "!d" =>  counted Some(3)"##,
+        r##"admin "!d" =>  counted Some(3)"##,
+        r##"console "!d" =>  counted None"##,
+        r##"resident "!e" =>  counted None"##,
+        r##"admin "!e" =>  counted None"##,
+        r##"console "!e" =>  counted None"##,
+        r##"resident "!a\n" =>  counted Some(0)"##,
+        r##"admin "!a\n" =>  counted Some(0)"##,
+        r##"console "!a\n" =>  counted None"##,
+        r##"resident "!aa" =>  counted None"##,
+        r##"admin "!aa" =>  counted None"##,
+        r##"console "!aa" =>  counted None"##,
+        r##"resident "> <@a:x> q\n\n!a" =>  counted None"##,
+        r##"admin "> <@a:x> q\n\n!a" =>  counted None"##,
+        r##"console "> <@a:x> q\n\n!a" =>  counted None"##,
+        r##"resident "> <@a:x> q\n\n!scores" =>  counted None"##,
+        r##"admin "> <@a:x> q\n\n!scores" =>  counted None"##,
+        r##"console "> <@a:x> q\n\n!scores" =>  counted None"##,
+        r##"resident "!unknown" =>  counted None"##,
+        r##"admin "!unknown" =>  counted None"##,
+        r##"console "!unknown" =>  counted None"##,
+        r##"resident "!" =>  counted None"##,
+        r##"admin "!" =>  counted None"##,
+        r##"console "!" =>  counted None"##,
+        r##"resident "scores" =>  counted None"##,
+        r##"admin "scores" =>  counted None"##,
+        r##"console "scores" =>  counted None"##,
+        r##"resident "!scoresx" =>  counted None"##,
+        r##"admin "!scoresx" =>  counted None"##,
+        r##"console "!scoresx" =>  counted None"##,
+        r##"resident "!startquiz" => ⛔ Only admins can do that. (m.thread) counted None"##,
+        r##"resident "!STARTQUIZ" => ⛔ Only admins can do that. (m.thread) counted None"##,
+        r##"resident "!prefetch" => ⛔ Only admins can do that. (m.thread) counted None"##,
+        r##"resident "!triviaqa classify" => ⛔ Only admins can do that. (m.thread) counted None"##,
+    ];
+    assert_eq!(got, want);
+}
