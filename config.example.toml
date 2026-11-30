@@ -49,7 +49,7 @@ inter_question_secs = 10
 # Set to [] or omit to disable.  Default: [300] (5 minutes).
 reminder_before_secs = [300, 60]
 
-# IANA timezone for quiz scheduling.
+# IANA timezone for quiz scheduling (unset: the TZ environment variable, else Europe/Berlin).
 timezone = "Europe/Berlin"
 
 [trivia]
