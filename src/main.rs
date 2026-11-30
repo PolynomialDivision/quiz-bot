@@ -35,6 +35,8 @@ mod triviaqa;
 mod inbound_tests;
 #[cfg(test)]
 mod scheduler_tests;
+#[cfg(test)]
+mod stored_db_tests;
 
 use config::Config;
 use state::State;
@@ -97,8 +99,7 @@ async fn main() -> Result<()> {
     tokio::fs::create_dir_all(&store_path).await?;
 
     // ── Database (SQLite, lives in store dir) ────────────────────────────────
-    let db = db::Db::open(&store_path.join("quiz.db")).await?;
-    db.migrate().await?;
+    let db = db::open(&store_path.join("quiz.db")).await?;
     let db = Arc::new(db);
 
     // ── State (operational, non-analytics data) ───────────────────────────────

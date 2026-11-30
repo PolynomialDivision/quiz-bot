@@ -161,12 +161,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({"chunk": []})))
             .mount(server.server())
             .await;
-        let db = Arc::new(
-            db::Db::open(std::path::Path::new(":memory:"))
-                .await
-                .unwrap(),
-        );
-        db.migrate().await.unwrap();
+        let db = Arc::new(db::open(std::path::Path::new(":memory:")).await.unwrap());
         let config: Config = toml::from_str(CONFIG).unwrap();
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!(

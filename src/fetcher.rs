@@ -1386,8 +1386,7 @@ mod token_tests {
             .unlogged()
             .build()
             .await;
-        let db = Arc::new(crate::db::Db::open(Path::new(":memory:")).await.unwrap());
-        db.migrate().await.unwrap();
+        let db = Arc::new(crate::db::open(Path::new(":memory:")).await.unwrap());
         let config: Config = toml::from_str(TEST_CONFIG_TOML).unwrap();
         let settings = mxbot_common::settings::Settings::load(
             std::env::temp_dir().join(format!("quiz-settings-{}.json", std::process::id())),

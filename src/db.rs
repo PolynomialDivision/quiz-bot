@@ -124,6 +124,14 @@ impl Db {
 
 // ── Open & migrate ────────────────────────────────────────────────────────────
 
+/// The bot's database at `path` (`:memory:` for one in memory), opened and brought to the
+/// current schema.
+pub async fn open(path: &Path) -> Result<Db> {
+    let db = Db::open(path).await?;
+    db.migrate().await?;
+    Ok(db)
+}
+
 impl Db {
     pub async fn open(path: &Path) -> Result<Self> {
         let path = path.to_owned();
@@ -1498,8 +1506,7 @@ mod tests {
     use super::*;
 
     async fn test_db() -> Db {
-        let db = Db::open(Path::new(":memory:")).await.unwrap();
-        db.migrate().await.unwrap();
+        let db = open(Path::new(":memory:")).await.unwrap();
         db
     }
 
@@ -1642,14 +1649,12 @@ mod tests {
         ));
 
         {
-            let db = Db::open(&path).await.unwrap();
-            db.migrate().await.unwrap();
+            let db = open(&path).await.unwrap();
             insert_question_aged(&db, "Who painted the Mona Lisa?", 0).await;
         } // `db` dropped here: simulates the process exiting.
 
         {
-            let db = Db::open(&path).await.unwrap();
-            db.migrate().await.unwrap();
+            let db = open(&path).await.unwrap();
             assert!(
                 db.question_recently_asked("Who painted the Mona Lisa?", 60)
                     .await
