@@ -661,3 +661,229 @@ async fn every_command_and_its_misspellings_get_the_same_answer() {
     ];
     assert_eq!(got, want);
 }
+
+// ── The countdown bar and the reactions on a question ─────────────────────────
+
+/// The edits the bot sent, as (target, new body, mentions), oldest first.
+async fn edits(quiz: &Quiz) -> Vec<(String, String, serde_json::Value)> {
+    quiz.server
+        .sent()
+        .await
+        .into_iter()
+        .filter(|sent| sent.rel_type() == Some("m.replace"))
+        .map(|sent| {
+            (
+                sent.content["m.relates_to"]["event_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                sent.content["m.new_content"]["body"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+                sent.content["m.new_content"]["m.mentions"].clone(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_questions_countdown_is_edited_every_fifteen_seconds_down_to_zero() {
+    let quiz = quiz_bot().await;
+    let quiz_room = quiz.bot.client.get_room(room(QUIZ)).unwrap();
+    // a second of 40 ms: a minute's countdown in 2.4 s
+    let second = std::time::Duration::from_millis(40);
+    let start = tokio::time::Instant::now();
+    let event = event_id!("$q").to_owned();
+    let bar = quiz::count_down(&quiz_room, &event, 60, second, |left| format!("⏳ {left}s"));
+    let watch = async {
+        let mut seen: Vec<((String, String, serde_json::Value), std::time::Duration)> = Vec::new();
+        while seen.len() < 4 {
+            for edit in edits(&quiz).await.into_iter().skip(seen.len()) {
+                seen.push((edit, start.elapsed()));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        seen
+    };
+    let ((), seen) = tokio::join!(bar, watch);
+
+    let texts: Vec<&str> = seen.iter().map(|((_, text, _), _)| text.as_str()).collect();
+    assert_eq!(texts, ["⏳ 45s", "⏳ 30s", "⏳ 15s", "⏳ 0s"]);
+    for ((target, _, mentions), _) in &seen {
+        assert_eq!(target, "$q");
+        assert_eq!(*mentions, serde_json::json!({}), "an edit notifies nobody");
+    }
+    // at 15, 30, 45 and 60 seconds, every 15 seconds (a second here is 40 ms)
+    for (n, (_, at)) in seen.iter().enumerate() {
+        let due = second * (15 * (n as u32 + 1));
+        assert!(
+            *at >= due && *at < due + second * 3,
+            "edit {n} at {at:?}, due {due:?}"
+        );
+    }
+    assert_eq!(edits(&quiz).await.len(), 4, "no other edit");
+}
+
+#[tokio::test]
+async fn a_command_is_answered_while_a_countdown_edit_is_on_its_way() {
+    use mxbot_common::testing::wiremock::{matchers, Mock, ResponseTemplate};
+    let quiz = quiz_bot().await;
+    // the server takes its time with edits
+    Mock::given(matchers::method("PUT"))
+        .and(matchers::path_regex(r"/send/m\.room\.message/"))
+        .and(matchers::body_string_contains("m.replace"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"event_id": "$edit"}))
+                .set_delay(std::time::Duration::from_secs(3)),
+        )
+        .with_priority(1)
+        .mount(quiz.server.server().server())
+        .await;
+    let quiz_room = quiz.bot.client.get_room(room(QUIZ)).unwrap();
+    let event = event_id!("$q").to_owned();
+    let second = std::time::Duration::from_millis(1);
+    let bar = quiz::count_down(&quiz_room, &event, 15, second, |left| format!("⏳ {left}s"));
+    let command = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let asked = tokio::time::Instant::now();
+        quiz.deliver(
+            QUIZ,
+            vec![from(QUIZ, ALICE)
+                .text_msg("!help")
+                .event_id(event_id!("$help"))
+                .into_raw_sync()],
+        )
+        .await;
+        let answered = quiz
+            .server
+            .sent()
+            .await
+            .iter()
+            .any(|sent| sent.first_line() == HELP);
+        (answered, asked.elapsed())
+    };
+    let ((), (answered, took)) = tokio::join!(bar, command);
+    assert!(answered, "the command is answered");
+    assert!(
+        took < std::time::Duration::from_secs(2),
+        "not after the edit: {took:?}"
+    );
+}
+
+/// A reaction on `$q` as the server has it.
+fn tap(sender: &str, key: &str, ts: u64) -> serde_json::Value {
+    serde_json::json!({
+        "type": "m.reaction", "event_id": format!("$tap-{ts}"), "sender": sender,
+        "origin_server_ts": ts, "room_id": QUIZ,
+        "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$q", "key": key}},
+    })
+}
+
+fn answer(choice: u8, source: &'static str, at_ms: i64) -> db::AnswerRecord {
+    db::AnswerRecord {
+        choice,
+        source,
+        submitted_at: chrono::DateTime::from_timestamp_millis(at_ms).unwrap(),
+        changed_answer: false,
+    }
+}
+
+#[tokio::test]
+async fn the_reactions_on_a_question_remove_correct_and_add_answers() {
+    use mxbot_common::testing::wiremock::{matchers, Mock, ResponseTemplate};
+    let quiz = quiz_bot().await;
+    let own = quiz.bot.user_id.to_string();
+    // newest first, in two pages
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path_regex(r"/relations/"))
+        .and(matchers::query_param("from", "page-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "chunk": [tap(BOB, "🇨", 3_000), tap("@erin:example.org", "🇩", 2_000)],
+        })))
+        .with_priority(1)
+        .mount(quiz.server.server().server())
+        .await;
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path_regex(r"/relations/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "chunk": [tap(ALICE, "🇧", 5_000), tap(&own, "🇦", 4_500), tap(ALICE, "🇦", 4_000),
+                      tap("@frank:example.org", "👍", 3_500)],
+            "next_batch": "page-2",
+        })))
+        .with_priority(2)
+        .mount(quiz.server.server().server())
+        .await;
+    let quiz_room = quiz.bot.client.get_room(room(QUIZ)).unwrap();
+    let mut answers = HashMap::from([
+        (ALICE.to_owned(), answer(0, "reaction", 1_000)),
+        (CAROL.to_owned(), answer(2, "reaction", 1_000)),
+        ("@dave:example.org".to_owned(), answer(0, "text", 1_000)),
+    ]);
+    quiz::reconcile_reactions(
+        &quiz.bot.client,
+        &quiz_room,
+        &event_id!("$q").to_owned(),
+        3,
+        &mut answers,
+    )
+    .await;
+    let mut got: Vec<_> = answers
+        .iter()
+        .map(|(who, a)| {
+            (
+                who.as_str(),
+                a.choice,
+                a.source,
+                a.submitted_at.timestamp_millis(),
+                a.changed_answer,
+            )
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            (ALICE, 1, "reconciled", 5_000, true),
+            (BOB, 2, "reconciled", 3_000, false),
+            ("@dave:example.org", 0, "text", 1_000, false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn answers_stay_as_they_are_when_the_reactions_cannot_all_be_read() {
+    use mxbot_common::testing::wiremock::{matchers, Mock, ResponseTemplate};
+    let quiz = quiz_bot().await;
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path_regex(r"/relations/"))
+        .and(matchers::query_param("from", "page-2"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_json(serde_json::json!({"errcode": "M_UNKNOWN", "error": "no"})),
+        )
+        .with_priority(1)
+        .mount(quiz.server.server().server())
+        .await;
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path_regex(r"/relations/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "chunk": [tap(BOB, "🇨", 3_000)], "next_batch": "page-2",
+        })))
+        .with_priority(2)
+        .mount(quiz.server.server().server())
+        .await;
+    let quiz_room = quiz.bot.client.get_room(room(QUIZ)).unwrap();
+    let mut answers = HashMap::from([(CAROL.to_owned(), answer(2, "reaction", 1_000))]);
+    quiz::reconcile_reactions(
+        &quiz.bot.client,
+        &quiz_room,
+        &event_id!("$q").to_owned(),
+        4,
+        &mut answers,
+    )
+    .await;
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[CAROL].choice, 2);
+}

@@ -326,7 +326,7 @@ async fn fetch_relations_page(
 /// the server (missed on the stream) are added with source "reconciled" and
 /// submitted_at = when the server received the reaction, so speed stats stay
 /// right.
-async fn reconcile_reactions(
+pub(crate) async fn reconcile_reactions(
     client: &Client,
     room: &Room,
     q_event_id: &OwnedEventId,
@@ -728,37 +728,10 @@ pub async fn start_quiz(
         }
 
         // ── Countdown ─────────────────────────────────────────────────────────
-        // Against a deadline: a slow (retried) edit doesn't lengthen the
-        // time to answer.
-        const EDIT_INTERVAL: u64 = 15;
-        let answers_close = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout);
-        let mut remaining = timeout;
-        while remaining > EDIT_INTERVAL {
-            remaining -= EDIT_INTERVAL;
-            tokio::time::sleep_until(answers_close - tokio::time::Duration::from_secs(remaining))
-                .await;
-            send::post(
-                &room,
-                &outgoing::countdown(
-                    q_event_id.clone(),
-                    &question_text(q_num, round_len, &fetched, &choices, timeout, remaining),
-                ),
-                &SendKey::fresh(),
-            )
-            .await
-            .ok();
-        }
-        tokio::time::sleep_until(answers_close).await;
-        send::post(
-            &room,
-            &outgoing::countdown(
-                q_event_id.clone(),
-                &question_text(q_num, round_len, &fetched, &choices, timeout, 0),
-            ),
-            &SendKey::fresh(),
-        )
-        .await
-        .ok();
+        count_down(&room, &q_event_id, timeout, ONE_SECOND, |remaining| {
+            question_text(q_num, round_len, &fetched, &choices, timeout, remaining)
+        })
+        .await;
 
         // Drain active quiz.
         let evaluated_at = chrono::Utc::now();
@@ -832,6 +805,44 @@ pub async fn start_quiz(
 
     info!("Quiz round finished ({questions_asked} questions)");
     Ok(())
+}
+
+/// A second of a countdown (shorter in tests).
+const ONE_SECOND: tokio::time::Duration = tokio::time::Duration::from_secs(1);
+
+/// The countdown of the question `event` in `room`: edited every 15 seconds to `text` of the
+/// seconds left, the last time at 0, when the answers close. Against a deadline: a slow
+/// (retried) edit doesn't lengthen the time to answer.
+pub(crate) async fn count_down(
+    room: &Room,
+    event: &OwnedEventId,
+    timeout: u64,
+    second: tokio::time::Duration,
+    text: impl Fn(u64) -> String,
+) {
+    const EDIT_INTERVAL: u64 = 15;
+    let seconds = |n: u64| second.saturating_mul(u32::try_from(n).unwrap_or(u32::MAX));
+    let answers_close = tokio::time::Instant::now() + seconds(timeout);
+    let mut remaining = timeout;
+    while remaining > EDIT_INTERVAL {
+        remaining -= EDIT_INTERVAL;
+        tokio::time::sleep_until(answers_close - seconds(remaining)).await;
+        send::post(
+            room,
+            &outgoing::countdown(event.clone(), &text(remaining)),
+            &SendKey::fresh(),
+        )
+        .await
+        .ok();
+    }
+    tokio::time::sleep_until(answers_close).await;
+    send::post(
+        room,
+        &outgoing::countdown(event.clone(), &text(0)),
+        &SendKey::fresh(),
+    )
+    .await
+    .ok();
 }
 
 /// A question that was posted: what its evaluation needs.
