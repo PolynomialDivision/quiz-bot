@@ -36,7 +36,7 @@ pub async fn close_interrupted_rounds(ctx: &BotContext, client: &Client) {
         .get_room(&ctx.room_id)
         .filter(|room| room.state() == RoomState::Joined);
     for round in rounds {
-        if let Err(e) = close(ctx, client, room.as_ref(), &round).await {
+        if let Err(e) = close(ctx, room.as_ref(), &round).await {
             error!(
                 round_id = round.id,
                 "Could not close an interrupted round: {e:#}"
@@ -47,7 +47,6 @@ pub async fn close_interrupted_rounds(ctx: &BotContext, client: &Client) {
 
 async fn close(
     ctx: &BotContext,
-    client: &Client,
     room: Option<&Room>,
     round: &UnfinishedRound,
 ) -> anyhow::Result<()> {
@@ -72,16 +71,7 @@ async fn close(
         };
         // What the bot had collected was in memory; the reactions on the question are not.
         let mut answers = HashMap::new();
-        evaluate_question(
-            ctx,
-            client,
-            room,
-            &asked_question,
-            &mut answers,
-            &mut scores,
-            None,
-        )
-        .await;
+        evaluate_question(ctx, room, &asked_question, &mut answers, &mut scores, None).await;
         asked += 1;
     }
 

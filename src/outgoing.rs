@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use mxbot_common::{
-    format::{Message, Notify, Text},
+    format::{Message, Text},
     matrix_sdk::ruma::{
         events::room::message::RoomMessageEventContent, OwnedEventId, OwnedUserId, UserId,
     },
@@ -33,9 +33,11 @@ pub fn question(text: &str, first: bool) -> Message {
     }
 }
 
-/// The question `event_id` with its countdown moved on: an edit that notifies nobody.
+/// The question `event_id` with its countdown moved on: an edit that notifies nobody (what
+/// `quiz::count_down` has `live` send).
+#[cfg(test)]
 pub fn countdown(event_id: OwnedEventId, text: &str) -> Message {
-    Message::plain(text).edit(&event_id, Notify::Nobody)
+    Message::plain(text).edit(&event_id, mxbot_common::format::Notify::Nobody)
 }
 
 /// A player as a pill that notifies them, labelled with `names` (else the localpart).

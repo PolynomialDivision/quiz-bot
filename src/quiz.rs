@@ -1,6 +1,10 @@
 use mxbot_common::matrix_sdk;
 use mxbot_common::media;
 use mxbot_common::send::{self, SendKey};
+use mxbot_common::{
+    format::Message,
+    live::{Live, View},
+};
 use std::{collections::HashMap, sync::Arc};
 
 use anyhow::Context;
@@ -270,54 +274,6 @@ async fn send_question_with_retry(
 
 // ── Reaction reconciliation ───────────────────────────────────────────────────
 
-/// Fetch one page of reactions related to `q_event_id`, retrying transient
-/// failures. This query is the one mechanism that recovers a reaction the
-/// live sync stream missed (e.g. it arrived while `start_quiz` was already
-/// draining `active_quiz` for evaluation). A single failed request here
-/// must not silently disable it. Mirrors the retry shape used elsewhere
-/// (see `send_question_with_retry`).
-///
-/// Uses `Room::relations`, which transparently decrypts each returned event,
-/// filtering only by relation type (`m.annotation`) rather than by the
-/// plaintext `m.reaction` event type. In an encrypted room, reactions travel
-/// wrapped as `m.room.encrypted` at the wire level, so a plaintext
-/// event-type filter (as this used to do via a raw, non-decrypting API
-/// call) matches nothing and silently returns an empty page. Filtering
-/// client-side (below) after decryption works regardless of room encryption.
-async fn fetch_relations_page(
-    room: &Room,
-    q_event_id: &OwnedEventId,
-    from: Option<String>,
-) -> matrix_sdk::Result<matrix_sdk::room::Relations> {
-    use matrix_sdk::room::{IncludeRelations, RelationsOptions};
-    use matrix_sdk::ruma::events::relation::RelationType;
-
-    const MAX_ATTEMPTS: u32 = 4;
-    let mut last_err = None;
-
-    for attempt in 0..MAX_ATTEMPTS {
-        if attempt > 0 {
-            let delay = 2u64.pow(attempt - 1).min(30); // 1 s, 2 s, 4 s
-            warn!(
-                question_event_id = %q_event_id,
-                "Reaction reconciliation query failed: retry {attempt}/{MAX_ATTEMPTS} in {delay}s"
-            );
-            tokio::time::sleep(tokio::time::Duration::from_secs(delay)).await;
-        }
-        let options = RelationsOptions {
-            from: from.clone(),
-            include_relations: IncludeRelations::RelationsOfType(RelationType::Annotation),
-            ..Default::default()
-        };
-        match room.relations(q_event_id.clone(), options).await {
-            Ok(relations) => return Ok(relations),
-            Err(e) => last_err = Some(e),
-        }
-    }
-
-    Err(last_err.expect("loop runs MAX_ATTEMPTS >= 1 time"))
-}
-
 /// Fetch all reactions from the server after the countdown and merge them
 /// into the in-memory answer map. This is the authoritative check at
 /// evaluation time: it doesn't matter whether the live sync stream had
@@ -325,102 +281,55 @@ async fn fetch_relations_page(
 /// question closed, only whether the homeserver has it. Users found only on
 /// the server (missed on the stream) are added with source "reconciled" and
 /// submitted_at = when the server received the reaction, so speed stats stay
-/// right.
+/// right. The reactions are read with `reaction::collect` (decrypted, every
+/// page, retried); when not all of them can be read, the answers stay as
+/// they are.
 pub(crate) async fn reconcile_reactions(
-    client: &Client,
     room: &Room,
     q_event_id: &OwnedEventId,
     n_choices: u8,
     answers: &mut HashMap<String, AnswerRecord>,
 ) {
-    use matrix_sdk::ruma::events::AnyMessageLikeEvent;
-
-    let mut server_answers: HashMap<String, ServerAnswer> = HashMap::new();
-    let mut from: Option<String> = None;
-    let mut fully_synced = false;
-    let mut undecryptable = 0u32;
-
-    loop {
-        let relations = match fetch_relations_page(room, q_event_id, from.clone()).await {
-            Ok(r) => r,
-            Err(e) => {
-                warn!(
-                    question_event_id = %q_event_id,
-                    "Reaction reconciliation failed after retries: evaluating with \
-                     live-stream answers only: {e}"
-                );
-                break;
-            }
-        };
-
-        for event in &relations.chunk {
-            if event.kind.is_utd() {
-                undecryptable += 1;
-                continue;
-            }
-            let Ok(AnyMessageLikeEvent::Reaction(ev)) = event
-                .kind
-                .raw()
-                .deserialize_as_unchecked::<AnyMessageLikeEvent>()
-            else {
-                continue;
-            };
-            let Some(orig) = ev.as_original() else {
-                continue; // Redacted. The user un-reacted; correctly excluded.
-            };
-            // Skip the bot's own 🇦🇧🇨🇩 reactions it posted for tap-to-answer.
-            if client
-                .user_id()
-                .map(|id| id == orig.sender)
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let choice = match orig.content.relates_to.key.as_str() {
-                "🇦" => 0u8,
-                "🇧" => 1,
-                "🇨" => 2,
-                "🇩" => 3,
-                _ => continue,
-            };
-            if choice >= n_choices {
-                continue;
-            }
-            let sent_at =
-                chrono::DateTime::from_timestamp_millis(i64::from(orig.origin_server_ts.get()))
-                    .unwrap_or_else(chrono::Utc::now);
-            // `Room::relations` defaults to backward (most-recent-first)
-            // order, so the first entry seen per sender is their latest
-            // reaction: relevant if a client doesn't auto-redact a
-            // superseded reaction before sending the new one.
-            server_answers
-                .entry(orig.sender.as_str().to_owned())
-                .or_insert(ServerAnswer { choice, sent_at });
+    let collected = match mxbot_common::reaction::collect(room, q_event_id).await {
+        Ok(collected) => collected,
+        Err(e) => {
+            // Only a partial (or no) view of the server's reaction state is
+            // available. Trusting it would risk *dropping* answers the live
+            // stream already recorded correctly: worse than doing nothing.
+            warn!(
+                question_event_id = %q_event_id,
+                "Reaction reconciliation failed after retries: evaluating with \
+                 live-stream answers only: {e}"
+            );
+            return;
         }
-
-        match relations.next_batch_token {
-            Some(token) => from = Some(token),
-            None => {
-                fully_synced = true;
-                break;
-            }
-        }
-    }
-
-    if undecryptable > 0 {
+    };
+    if collected.undecryptable > 0 {
         warn!(
             question_event_id = %q_event_id,
-            count = undecryptable,
+            count = collected.undecryptable,
             "Some reactions to this question could not be decrypted and were ignored"
         );
     }
-
-    if !fully_synced {
-        // Only a partial (or no) view of the server's reaction state is
-        // available. Trusting it would risk *dropping* answers the live
-        // stream already recorded correctly: worse than doing nothing.
-        return;
-    }
+    let choice = |key: &str| {
+        CHOICE_EMOJIS
+            .iter()
+            .position(|emoji| *emoji == key)
+            .and_then(|i| u8::try_from(i).ok())
+            .filter(|choice| *choice < n_choices)
+    };
+    // the latest reaction of each person (not the bot's own buttons): relevant if a client
+    // doesn't auto-redact a superseded reaction before sending the new one
+    let server_answers: HashMap<String, ServerAnswer> = collected
+        .latest_per_sender(|key| choice(key).is_some())
+        .into_iter()
+        .filter_map(|(sender, tap)| {
+            let sent_at = chrono::DateTime::from_timestamp_millis(i64::from(tap.at.get()))
+                .unwrap_or_else(chrono::Utc::now);
+            let choice = choice(&tap.key)?;
+            Some((sender.to_string(), ServerAnswer { choice, sent_at }))
+        })
+        .collect();
 
     let before = answers.len();
     let summary = merge_reconciled_answers(answers, &server_answers);
@@ -761,7 +670,6 @@ pub async fn start_quiz(
         };
         evaluate_question(
             &ctx,
-            &client,
             &room,
             &asked,
             &mut answers,
@@ -812,7 +720,8 @@ const ONE_SECOND: tokio::time::Duration = tokio::time::Duration::from_secs(1);
 
 /// The countdown of the question `event` in `room`: edited every 15 seconds to `text` of the
 /// seconds left, the last time at 0, when the answers close. Against a deadline: a slow
-/// (retried) edit doesn't lengthen the time to answer.
+/// (retried) edit doesn't lengthen the time to answer. Each edit is tried once (with the send
+/// port's retries); a failed one is made good by the next.
 pub(crate) async fn count_down(
     room: &Room,
     event: &OwnedEventId,
@@ -821,28 +730,27 @@ pub(crate) async fn count_down(
     text: impl Fn(u64) -> String,
 ) {
     const EDIT_INTERVAL: u64 = 15;
+    let bar = Live::given("countdown", room.client());
+    let show = |remaining: u64| {
+        let view = View::new(Message::plain(text(remaining)));
+        let views = vec![(room.room_id().to_owned(), event.clone(), view)];
+        let bar = bar.clone();
+        async move {
+            if let Err(e) = bar.edit_to("countdown", views).await {
+                warn!("Countdown edit failed: {e:#}");
+            }
+        }
+    };
     let seconds = |n: u64| second.saturating_mul(u32::try_from(n).unwrap_or(u32::MAX));
     let answers_close = tokio::time::Instant::now() + seconds(timeout);
     let mut remaining = timeout;
     while remaining > EDIT_INTERVAL {
         remaining -= EDIT_INTERVAL;
         tokio::time::sleep_until(answers_close - seconds(remaining)).await;
-        send::post(
-            room,
-            &outgoing::countdown(event.clone(), &text(remaining)),
-            &SendKey::fresh(),
-        )
-        .await
-        .ok();
+        show(remaining).await;
     }
     tokio::time::sleep_until(answers_close).await;
-    send::post(
-        room,
-        &outgoing::countdown(event.clone(), &text(0)),
-        &SendKey::fresh(),
-    )
-    .await
-    .ok();
+    show(0).await;
 }
 
 /// A question that was posted: what its evaluation needs.
@@ -862,7 +770,6 @@ pub(crate) struct Asked {
 /// question, if one follows), with the explanation if one is configured.
 pub(crate) async fn evaluate_question(
     ctx: &BotContext,
-    client: &Client,
     room: &Room,
     asked: &Asked,
     answers: &mut HashMap<String, AnswerRecord>,
@@ -875,7 +782,7 @@ pub(crate) async fn evaluate_question(
     let question_id = asked.question_id;
     let round_id = asked.round_id;
     // ── Reconcile reactions from server ───────────────────────────────────
-    reconcile_reactions(client, room, q_event_id, choices.len() as u8, answers).await;
+    reconcile_reactions(room, q_event_id, choices.len() as u8, answers).await;
 
     // ── Build correct / wrong lists ───────────────────────────────────────
     let correct_emoji = CHOICE_EMOJIS[correct_index as usize];

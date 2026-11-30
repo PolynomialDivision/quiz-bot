@@ -821,14 +821,7 @@ async fn the_reactions_on_a_question_remove_correct_and_add_answers() {
         (CAROL.to_owned(), answer(2, "reaction", 1_000)),
         ("@dave:example.org".to_owned(), answer(0, "text", 1_000)),
     ]);
-    quiz::reconcile_reactions(
-        &quiz.bot.client,
-        &quiz_room,
-        &event_id!("$q").to_owned(),
-        3,
-        &mut answers,
-    )
-    .await;
+    quiz::reconcile_reactions(&quiz_room, &event_id!("$q").to_owned(), 3, &mut answers).await;
     let mut got: Vec<_> = answers
         .iter()
         .map(|(who, a)| {
@@ -876,14 +869,7 @@ async fn answers_stay_as_they_are_when_the_reactions_cannot_all_be_read() {
         .await;
     let quiz_room = quiz.bot.client.get_room(room(QUIZ)).unwrap();
     let mut answers = HashMap::from([(CAROL.to_owned(), answer(2, "reaction", 1_000))]);
-    quiz::reconcile_reactions(
-        &quiz.bot.client,
-        &quiz_room,
-        &event_id!("$q").to_owned(),
-        4,
-        &mut answers,
-    )
-    .await;
+    quiz::reconcile_reactions(&quiz_room, &event_id!("$q").to_owned(), 4, &mut answers).await;
     assert_eq!(answers.len(), 1);
     assert_eq!(answers[CAROL].choice, 2);
 }
