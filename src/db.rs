@@ -1,25 +1,22 @@
-//! SQLite persistence layer via rusqlite + spawn_blocking.
+//! SQLite persistence layer on `mxbot_common::sqlite`: one connection used off the runtime,
+//! numbered migrations.
 //!
 //! The database file lives at `{STORE_PATH}/quiz.db`: same directory as
 //! state.json.  No separate process or configuration required.
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
+use mxbot_common::sqlite;
 use rand::Rng;
 use rusqlite::{params, Connection, OptionalExtension};
-use std::{
-    collections::HashMap,
-    path::Path,
-    sync::{Arc, Mutex},
-};
-use tracing::info;
+use std::{collections::HashMap, path::Path};
 
-use crate::fetcher;
-
-// ── Pool wrapper ──────────────────────────────────────────────────────────────
+/// The bot's migrations. Never edit one that has shipped: add the next.
+pub(crate) const MIGRATIONS: &sqlite::Migrations =
+    &[(1, include_str!("../migrations/001_schema.sql"))];
 
 pub struct Db {
-    conn: Arc<Mutex<Connection>>,
+    db: sqlite::Db,
 }
 
 // ── Result types ──────────────────────────────────────────────────────────────
@@ -103,185 +100,25 @@ pub struct AnswerRecord {
     pub changed_answer: bool,
 }
 
-// ── Spawn-blocking helper ─────────────────────────────────────────────────────
-
 impl Db {
-    /// Run a synchronous closure on the connection inside spawn_blocking.
+    /// Run `f` on the connection, off the runtime.
     async fn run<F, T>(&self, f: F) -> Result<T>
     where
         F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
-        let conn = Arc::clone(&self.conn);
-        tokio::task::spawn_blocking(move || {
-            let mut conn = conn.lock().map_err(|e| anyhow::anyhow!("DB mutex: {e}"))?;
-            f(&mut conn)
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("spawn_blocking: {e}"))?
+        self.db.run(f).await
     }
 }
 
-// ── Open & migrate ────────────────────────────────────────────────────────────
+// ── Open ──────────────────────────────────────────────────────────────────────
 
 /// The bot's database at `path` (`:memory:` for one in memory), opened and brought to the
-/// current schema.
+/// current schema. A database from a newer image is refused.
 pub async fn open(path: &Path) -> Result<Db> {
-    let db = Db::open(path).await?;
-    db.migrate().await?;
-    Ok(db)
-}
-
-impl Db {
-    pub async fn open(path: &Path) -> Result<Self> {
-        let path = path.to_owned();
-        let conn = tokio::task::spawn_blocking(move || -> Result<Connection> {
-            let conn = Connection::open(&path)
-                .with_context(|| format!("Opening SQLite at {}", path.display()))?;
-            conn.execute_batch(
-                "PRAGMA journal_mode=WAL;
-                 PRAGMA foreign_keys=ON;
-                 PRAGMA synchronous=NORMAL;",
-            )?;
-            Ok(conn)
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("spawn_blocking: {e}"))??;
-
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-        })
-    }
-
-    pub async fn migrate(&self) -> Result<()> {
-        self.run(|conn| {
-            conn.execute_batch(include_str!("../migrations/001_initial.sql"))
-                .context("Applying DB schema")?;
-            conn.execute_batch(include_str!("../migrations/002_fix_round_totals.sql"))
-                .context("Backfilling round_scores.total_count")?;
-            conn.execute_batch(include_str!("../migrations/003_monthly_leaderboard.sql"))
-                .context("Applying monthly leaderboard schema")?;
-            Self::migrate_category_group_column(conn)
-                .context("Migrating questions.category_group")?;
-            Self::migrate_normalized_text_column(conn)
-                .context("Migrating questions.normalized_text")?;
-            conn.execute_batch(include_str!("../migrations/004_question_reuse_policy.sql"))
-                .context("Applying question reuse policy schema")?;
-            conn.execute_batch(include_str!("../migrations/005_triviaqa.sql"))
-                .context("Applying TriviaQA pool schema")?;
-            Self::migrate_triviaqa_generation_columns(conn)
-                .context("Migrating TriviaQA generation columns")?;
-            Ok(())
-        })
-        .await?;
-        info!("DB schema applied");
-        Ok(())
-    }
-
-    /// `generation_version` (which prompt produced a row's classification,
-    /// rows from an older one are re-classified) and `rejected_reason` (the
-    /// LLM or an admin found the question unsuitable; never served).
-    fn migrate_triviaqa_generation_columns(conn: &mut Connection) -> Result<()> {
-        let names = {
-            let mut stmt = conn.prepare("PRAGMA table_info(triviaqa_pool)")?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        if !names.iter().any(|n| n == "generation_version") {
-            conn.execute(
-                "ALTER TABLE triviaqa_pool ADD COLUMN generation_version INTEGER",
-                [],
-            )?;
-        }
-        if !names.iter().any(|n| n == "rejected_reason") {
-            conn.execute(
-                "ALTER TABLE triviaqa_pool ADD COLUMN rejected_reason TEXT",
-                [],
-            )?;
-        }
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_triviaqa_pool_ready
-                 ON triviaqa_pool (generation_version, category_group, difficulty)",
-            [],
-        )?;
-        Ok(())
-    }
-
-    fn migrate_category_group_column(conn: &mut Connection) -> Result<()> {
-        let has_column = {
-            let mut stmt = conn.prepare("PRAGMA table_info(questions)")?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
-            let names = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-            names.iter().any(|name| name == "category_group")
-        };
-
-        if !has_column {
-            conn.execute("ALTER TABLE questions ADD COLUMN category_group TEXT", [])?;
-        }
-
-        let rows = {
-            let mut stmt = conn.prepare(
-                "SELECT id, category
-                 FROM questions
-                 WHERE category_group IS NULL OR category_group = ''",
-            )?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-
-        let tx = conn.transaction()?;
-        for (id, category) in rows {
-            let group = fetcher::category_group_label(&category);
-            tx.execute(
-                "UPDATE questions SET category_group = ?1 WHERE id = ?2",
-                params![group, id],
-            )?;
-        }
-        tx.commit()?;
-
-        Ok(())
-    }
-
-    /// Add and backfill `questions.normalized_text`, used to catch
-    /// near-duplicate questions that differ only in punctuation/whitespace
-    /// (e.g. OpenTDB entries for the same fact that quote the answer
-    /// differently: `Who painted "The Starry Night"?` vs `Who painted the
-    /// Starry Night?`). Plain SQL can't strip punctuation portably, so the
-    /// column is populated here rather than in a .sql migration.
-    fn migrate_normalized_text_column(conn: &mut Connection) -> Result<()> {
-        let has_column = {
-            let mut stmt = conn.prepare("PRAGMA table_info(questions)")?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
-            let names = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-            names.iter().any(|name| name == "normalized_text")
-        };
-
-        if !has_column {
-            conn.execute("ALTER TABLE questions ADD COLUMN normalized_text TEXT", [])?;
-        }
-
-        let rows = {
-            let mut stmt = conn.prepare(
-                "SELECT id, question_text
-                 FROM questions
-                 WHERE normalized_text IS NULL OR normalized_text = ''",
-            )?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-
-        let tx = conn.transaction()?;
-        for (id, question_text) in rows {
-            let normalized = normalize_question_text(&question_text);
-            tx.execute(
-                "UPDATE questions SET normalized_text = ?1 WHERE id = ?2",
-                params![normalized, id],
-            )?;
-        }
-        tx.commit()?;
-
-        Ok(())
-    }
+    Ok(Db {
+        db: sqlite::Db::open(path, MIGRATIONS, sqlite::Options::default()).await?,
+    })
 }
 
 /// Fold a question down to a form suitable for near-duplicate comparison:
@@ -1499,7 +1336,7 @@ impl Db {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{path::Path, sync::Arc};
 
     use chrono::{TimeZone, Utc};
 

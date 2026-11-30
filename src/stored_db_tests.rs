@@ -476,3 +476,251 @@ async fn a_database_the_image_before_created_is_read_and_played_on() {
 async fn a_database_from_before_category_groups_is_read_and_played_on() {
     the_bot_takes_over(Created::BeforeCategoryGroups).await;
 }
+
+/// The tables, indexes and their SQL as SQLite keeps them, without the migrations' own table.
+fn schema(path: &Path) -> Vec<(String, String, Option<String>)> {
+    let conn = Connection::open(path).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT type, name, sql FROM sqlite_master
+             WHERE tbl_name != 'schema_migrations' ORDER BY type, name",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap();
+    rows.collect::<rusqlite::Result<_>>().unwrap()
+}
+
+fn applied_migrations(path: &Path) -> Vec<i64> {
+    let conn = Connection::open(path).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT version FROM schema_migrations ORDER BY version")
+        .unwrap();
+    let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+    rows.collect::<rusqlite::Result<_>>().unwrap()
+}
+
+#[tokio::test]
+async fn migration_1_keeps_a_database_of_the_image_before_and_makes_the_same_on_an_empty_one() {
+    let dir = TempDir::new();
+    for created in [Created::ByTheImageBefore, Created::BeforeCategoryGroups] {
+        let path = dir.path().join(format!("{created:?}.db"));
+        left_by_the_image_before(&path, created);
+        let before = schema(&path);
+        drop(db::open(&path).await.unwrap());
+        assert_eq!(schema(&path), before, "{created:?}");
+        assert_eq!(applied_migrations(&path), [1], "{created:?}");
+    }
+    let empty = dir.path().join("empty.db");
+    drop(db::open(&empty).await.unwrap());
+    assert_eq!(
+        schema(&empty),
+        schema(&dir.path().join("ByTheImageBefore.db"))
+    );
+    assert_eq!(applied_migrations(&empty), [1]);
+}
+
+/// How the image before opened its database (`Db::open` and `Db::migrate` before
+/// `mxbot_common::sqlite`), step by step. Its `001`, `003`, `004` and `005` were only
+/// `CREATE … IF NOT EXISTS`: they are written here as the tables and indexes they make, without
+/// the columns the Rust steps after them add.
+fn opened_by_the_image_before(path: &Path) {
+    let mut conn = Connection::open(path).unwrap();
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA foreign_keys=ON;
+         PRAGMA synchronous=NORMAL;",
+    )
+    .unwrap();
+    let if_not_exists = |sql: &str| {
+        sql.replace("CREATE TABLE ", "CREATE TABLE IF NOT EXISTS ")
+            .replace("CREATE INDEX ", "CREATE INDEX IF NOT EXISTS ")
+    };
+    let indexes: Vec<&str> = INDEXES.split_inclusive(';').collect();
+    // 001
+    conn.execute_batch(&if_not_exists(&format!(
+        "{PLAYERS};\n{ROUNDS};\n{QUESTIONS_UP_TO_CATEGORY}{CATEGORY_GROUP}{QUESTIONS_FROM_DIFFICULTY});\n\
+         {ANSWERS};\n{ROUND_SCORES};\n{BOT_KV};\n{}",
+        indexes[..8].concat()
+    )))
+    .unwrap();
+    // 002
+    conn.execute_batch(
+        "UPDATE round_scores
+         SET total_count = (
+             SELECT COALESCE(r.n_questions_actual, r.n_questions_planned)
+             FROM rounds r
+             WHERE r.id = round_scores.round_id
+         )
+         WHERE total_count < (
+             SELECT COALESCE(r.n_questions_actual, r.n_questions_planned)
+             FROM rounds r
+             WHERE r.id = round_scores.round_id
+         );",
+    )
+    .unwrap();
+    // 003
+    conn.execute_batch(&if_not_exists(&format!(
+        "{MONTHLY_LEADERBOARD_POSTS};\n{}",
+        indexes[8]
+    )))
+    .unwrap();
+    // questions.category_group and questions.normalized_text, added and filled in Rust
+    for (column, fill) in [
+        (
+            "category_group",
+            crate::fetcher::category_group_label as fn(&str) -> String,
+        ),
+        ("normalized_text", db::normalize_question_text),
+    ] {
+        let source = if column == "category_group" {
+            "category"
+        } else {
+            "question_text"
+        };
+        let has_column = conn
+            .prepare("PRAGMA table_info(questions)")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .any(|name| name.unwrap() == column);
+        if !has_column {
+            conn.execute(
+                &format!("ALTER TABLE questions ADD COLUMN {column} TEXT"),
+                [],
+            )
+            .unwrap();
+        }
+        let rows: Vec<(i64, String)> = conn
+            .prepare(&format!(
+                "SELECT id, {source} FROM questions WHERE {column} IS NULL OR {column} = ''"
+            ))
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let tx = conn.transaction().unwrap();
+        for (id, text) in rows {
+            tx.execute(
+                &format!("UPDATE questions SET {column} = ?1 WHERE id = ?2"),
+                rusqlite::params![fill(&text), id],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    // 004, 005
+    conn.execute_batch(&if_not_exists(&format!(
+        "{}\n{};\n{}",
+        indexes[9],
+        TRIVIAQA_POOL.replace(
+            "\n, generation_version INTEGER, rejected_reason TEXT)",
+            "\n)"
+        ),
+        indexes[10]
+    )))
+    .unwrap();
+    // triviaqa_pool's generation columns, added in Rust
+    let names: Vec<String> = conn
+        .prepare("PRAGMA table_info(triviaqa_pool)")
+        .unwrap()
+        .query_map([], |r| r.get(1))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    for (column, kind) in [
+        ("generation_version", "INTEGER"),
+        ("rejected_reason", "TEXT"),
+    ] {
+        if !names.iter().any(|n| n == column) {
+            conn.execute(
+                &format!("ALTER TABLE triviaqa_pool ADD COLUMN {column} {kind}"),
+                [],
+            )
+            .unwrap();
+        }
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_triviaqa_pool_ready
+                 ON triviaqa_pool (generation_version, category_group, difficulty)",
+        [],
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn the_image_before_opens_a_database_this_one_opened_and_changes_nothing() {
+    let dir = TempDir::new();
+    for created in [
+        None,
+        Some(Created::ByTheImageBefore),
+        Some(Created::BeforeCategoryGroups),
+    ] {
+        let path = dir.path().join(format!("{created:?}.db"));
+        if let Some(created) = created {
+            left_by_the_image_before(&path, created);
+        }
+        let db = db::open(&path).await.unwrap();
+        let round = db
+            .create_round(&RoundParams {
+                room_id: "!quiz:example.org",
+                n_questions_planned: 1,
+                triggered_by: "schedule",
+                config_answer_timeout: 30,
+                config_questions_per_round: 1,
+                config_timezone: "Europe/Berlin",
+                config_category_id: None,
+                config_difficulty: None,
+            })
+            .await
+            .unwrap();
+        db.finish_round_with_scores(
+            round,
+            1,
+            &HashMap::from([("@alice:example.org".to_owned(), (1, 1))]),
+        )
+        .await
+        .unwrap();
+        drop(db);
+        let after = schema(&path);
+
+        // rolled back: the image before opens it, and the update again after that
+        opened_by_the_image_before(&path);
+        assert_eq!(schema(&path), after, "{created:?}");
+        let db = db::open(&path).await.unwrap();
+        let rounds = if created.is_some() { 2 } else { 1 };
+        assert_eq!(db.round_count().await.unwrap(), rounds, "{created:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_database_no_image_brought_up_to_date_is_refused_as_it_was_until_the_image_before_did() {
+    let dir = TempDir::new();
+    let path = dir.path().join("may.db");
+    // as the first image with a database created it (May 2026)
+    let indexes: Vec<&str> = INDEXES.split_inclusive(';').collect();
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(&format!(
+            "{PLAYERS};\n{ROUNDS};\n{QUESTIONS_UP_TO_CATEGORY}{QUESTIONS_FROM_DIFFICULTY});\n\
+             {ANSWERS};\n{ROUND_SCORES};\n{BOT_KV};\n{}",
+            indexes[..8].concat()
+        ))
+        .unwrap();
+    let before = schema(&path);
+    let error = format!("{:#}", db::open(&path).await.err().unwrap());
+    assert!(error.starts_with("Applying migration 1"), "{error}");
+    assert_eq!(schema(&path), before);
+    assert!(applied_migrations(&path).is_empty());
+
+    // the image before brings it up to date (as it left databases from May), then this one
+    // opens it
+    opened_by_the_image_before(&path);
+    let brought_up = dir.path().join("brought-up.db");
+    left_by_the_image_before(&brought_up, Created::BeforeCategoryGroups);
+    assert_eq!(schema(&path), schema(&brought_up));
+    let db = db::open(&path).await.unwrap();
+    assert_eq!(db.round_count().await.unwrap(), 0);
+}
