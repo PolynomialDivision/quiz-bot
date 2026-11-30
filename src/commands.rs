@@ -2,7 +2,11 @@ use anyhow::Result;
 use chrono::Timelike as _;
 use chrono_tz::Tz;
 use matrix_sdk::ruma::OwnedUserId;
-use mxbot_common::{format::Text, matrix_sdk};
+use mxbot_common::{
+    command::{Commands, Spec},
+    format::Text,
+    matrix_sdk,
+};
 use tracing::error;
 
 use crate::{
@@ -12,14 +16,43 @@ use crate::{
     triviaqa, BotContext,
 };
 
-/// The answer to a command: the bot's own markup, with what a person typed or a question
+/// The commands, flat (`!scores`, `!startquiz` …), ASCII letters in any case; a reply's quoted
+/// fallback at the top makes a message no command. `!a` to `!d` answer the open question. The
+/// help is written by hand ([`help_text`]); the table reads and says who may run what.
+pub const COMMANDS: Commands = Commands::flat(&[
+    Spec::new("startquiz", "", "").admin(),
+    Spec::new("schedulequiz", "", "").admin(),
+    Spec::new("cancelquiz", "", "").admin(),
+    Spec::new("resetstats", "", "").admin(),
+    Spec::new("triviaqa", "", "").admin(),
+    Spec::new("prefetch", "", "").admin(),
+    Spec::new("scores", "", "").aliases(&["leaderboard"]),
+    Spec::new("mystats", "", ""),
+    Spec::new("categories", "", ""),
+    Spec::new("catconfig", "", ""),
+    Spec::new("gameinfo", "", ""),
+    Spec::new("fastest", "", ""),
+    Spec::new("help", "", ""),
+    Spec::new("a", "", "").hidden(),
+    Spec::new("b", "", "").hidden(),
+    Spec::new("c", "", "").hidden(),
+    Spec::new("d", "", "").hidden(),
+])
+.raw_body();
+
+/// The answer to the command named `name` in [`COMMANDS`] (not `!a`–`!d`), with the words
+/// after it (`rest`, trimmed): the bot's own markup, with what a person typed or a question
 /// source said as text. Raw MXIDs in it become pills (the caller labels them).
-pub async fn handle(ctx: &BotContext, sender: &OwnedUserId, body: &str) -> Result<Option<Text>> {
-    let cmd = body.split_whitespace().next().unwrap_or("").to_lowercase();
-    match cmd.as_str() {
-        "!triviaqa" => cmd_triviaqa(ctx, sender, body).await,
-        "!prefetch" => cmd_prefetch(ctx, sender).await,
-        _ => Ok(bot_reply(ctx, sender, body, &cmd).await?.map(bot_text)),
+pub async fn handle(
+    ctx: &BotContext,
+    sender: &OwnedUserId,
+    name: &str,
+    rest: &str,
+) -> Result<Option<Text>> {
+    match name {
+        "triviaqa" => cmd_triviaqa(ctx, rest).await,
+        "prefetch" => cmd_prefetch(ctx).await,
+        _ => Ok(bot_reply(ctx, sender, name, rest).await?.map(bot_text)),
     }
 }
 
@@ -31,42 +64,30 @@ fn bot_text(reply: String) -> Text {
 async fn bot_reply(
     ctx: &BotContext,
     sender: &OwnedUserId,
-    body: &str,
-    cmd: &str,
+    name: &str,
+    rest: &str,
 ) -> Result<Option<String>> {
-    match cmd {
-        "!startquiz" => cmd_startquiz(ctx, sender, body).await,
-        "!schedulequiz" => cmd_schedulequiz(ctx, sender, body).await,
-        "!cancelquiz" => cmd_cancelquiz(ctx, sender, body).await,
-        "!resetstats" => cmd_resetstats(ctx, sender, body).await,
-        "!scores" | "!leaderboard" => cmd_scores(ctx).await,
-        "!mystats" => cmd_mystats(ctx, sender).await,
-        "!categories" => cmd_categories(ctx).await,
-        "!catconfig" => cmd_catconfig(ctx).await,
-        "!gameinfo" => cmd_gameinfo(ctx).await,
-        "!fastest" => cmd_fastest(ctx).await,
-        "!help" => Ok(Some(help_text())),
+    match name {
+        "startquiz" => cmd_startquiz(ctx, rest).await,
+        "schedulequiz" => cmd_schedulequiz(ctx, rest).await,
+        "cancelquiz" => cmd_cancelquiz(ctx, rest).await,
+        "resetstats" => cmd_resetstats(ctx, rest).await,
+        "scores" => cmd_scores(ctx).await,
+        "mystats" => cmd_mystats(ctx, sender).await,
+        "categories" => cmd_categories(ctx).await,
+        "catconfig" => cmd_catconfig(ctx).await,
+        "gameinfo" => cmd_gameinfo(ctx).await,
+        "fastest" => cmd_fastest(ctx).await,
+        "help" => Ok(Some(help_text())),
         _ => Ok(None),
     }
 }
 
-fn require_admin(ctx: &BotContext, sender: &OwnedUserId) -> Result<()> {
-    Ok(mxbot_common::admin::require_admin(
-        &ctx.admin_users,
-        sender,
-    )?)
-}
-
 // ── !startquiz ────────────────────────────────────────────────────────────────
 
-async fn cmd_startquiz(
-    ctx: &BotContext,
-    sender: &OwnedUserId,
-    body: &str,
-) -> Result<Option<String>> {
-    require_admin(ctx, sender)?;
+async fn cmd_startquiz(ctx: &BotContext, rest: &str) -> Result<Option<String>> {
     // `!startquiz triviaqa`: one round from one source, to test it.
-    let source = match body.split_whitespace().nth(1) {
+    let source = match rest.split_whitespace().next() {
         Some(arg) => match QuestionSource::parse(arg) {
             Some(source) => Some(source),
             None => {
@@ -104,9 +125,8 @@ async fn cmd_startquiz(
 // preview of a ready question with its category/difficulty/answers, a manual
 // classification run, and rejecting a bad question.
 
-async fn cmd_triviaqa(ctx: &BotContext, sender: &OwnedUserId, body: &str) -> Result<Option<Text>> {
-    require_admin(ctx, sender)?;
-    let args: Vec<&str> = body.split_whitespace().skip(1).collect();
+async fn cmd_triviaqa(ctx: &BotContext, rest: &str) -> Result<Option<Text>> {
+    let args: Vec<&str> = rest.split_whitespace().collect();
     if args.first().map(|a| a.to_ascii_lowercase()).as_deref() == Some("sample") {
         return triviaqa_sample(ctx, &args).await;
     }
@@ -251,9 +271,7 @@ async fn cmd_triviaqa_admin(ctx: &BotContext, args: &[&str]) -> Result<Option<St
 
 // ── !prefetch ─────────────────────────────────────────────────────────────────
 
-async fn cmd_prefetch(ctx: &BotContext, sender: &OwnedUserId) -> Result<Option<Text>> {
-    require_admin(ctx, sender)?;
-
+async fn cmd_prefetch(ctx: &BotContext) -> Result<Option<Text>> {
     let cached_before = ctx.state.lock().await.cached_questions.len();
     match fetcher::prefetch(ctx).await {
         Ok(n) => {
@@ -272,14 +290,8 @@ async fn cmd_prefetch(ctx: &BotContext, sender: &OwnedUserId) -> Result<Option<T
 
 // ── !resetstats ───────────────────────────────────────────────────────────────
 
-async fn cmd_resetstats(
-    ctx: &BotContext,
-    sender: &OwnedUserId,
-    body: &str,
-) -> Result<Option<String>> {
-    require_admin(ctx, sender)?;
-
-    let confirmed = body.split_whitespace().nth(1).unwrap_or("") == "confirm";
+async fn cmd_resetstats(ctx: &BotContext, rest: &str) -> Result<Option<String>> {
+    let confirmed = rest.split_whitespace().next().unwrap_or("") == "confirm";
     if !confirmed {
         return Ok(Some(
             "⚠️ Deletes ALL history: rounds, questions, answers, scores.\n\
@@ -650,20 +662,9 @@ async fn cmd_fastest(ctx: &BotContext) -> Result<Option<String>> {
 
 // ── !schedulequiz ─────────────────────────────────────────────────────────────
 
-async fn cmd_schedulequiz(
-    ctx: &BotContext,
-    sender: &OwnedUserId,
-    body: &str,
-) -> Result<Option<String>> {
-    require_admin(ctx, sender)?;
-
-    // Collect all tokens after the command name, stripping any surrounding quotes.
-    let time_arg = body
-        .split_once(char::is_whitespace)
-        .map(|(_, rest)| rest)
-        .unwrap_or("")
-        .trim()
-        .trim_matches(|c| c == '"' || c == '\'');
+async fn cmd_schedulequiz(ctx: &BotContext, rest: &str) -> Result<Option<String>> {
+    // All tokens after the command name, stripping any surrounding quotes.
+    let time_arg = rest.trim_matches(|c| c == '"' || c == '\'');
 
     if time_arg.is_empty() {
         // Show pending one-time quizzes.
@@ -753,19 +754,8 @@ async fn cmd_schedulequiz(
 
 // ── !cancelquiz ───────────────────────────────────────────────────────────────
 
-async fn cmd_cancelquiz(
-    ctx: &BotContext,
-    sender: &OwnedUserId,
-    body: &str,
-) -> Result<Option<String>> {
-    require_admin(ctx, sender)?;
-
-    let time_arg = body
-        .split_once(char::is_whitespace)
-        .map(|(_, rest)| rest)
-        .unwrap_or("")
-        .trim()
-        .trim_matches(|c| c == '"' || c == '\'');
+async fn cmd_cancelquiz(ctx: &BotContext, rest: &str) -> Result<Option<String>> {
+    let time_arg = rest.trim_matches(|c| c == '"' || c == '\'');
 
     if time_arg.is_empty() {
         return Ok(Some(

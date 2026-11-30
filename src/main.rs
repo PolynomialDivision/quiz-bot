@@ -2,7 +2,7 @@ use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use mxbot_common::{
-    dispatch::{Event, InboundBuilder, Origin, Reaction, Rooms, Said},
+    dispatch::{Call, Command, Event, InboundBuilder, Origin, Reaction, Rooms},
     format::Message,
     matrix_sdk::{
         ruma::{OwnedRoomId, OwnedUserId},
@@ -56,15 +56,19 @@ pub struct BotContext {
 /// to say. Command replies (leaderboards, speed stats, …) embed raw mxids
 /// for any player they mention: resolve them to display names via the same
 /// mention pipeline the round score uses.
-async fn command_reply(ctx: &BotContext, sender: &OwnedUserId, body: &str) -> Option<Message> {
-    match commands::handle(ctx, sender, body).await {
+async fn command_reply(
+    ctx: &BotContext,
+    sender: &OwnedUserId,
+    name: &str,
+    rest: &str,
+) -> Option<Message> {
+    match commands::handle(ctx, sender, name, rest).await {
         Ok(Some(reply)) => {
             let names = ctx.db.player_display_names().await.unwrap_or_default();
             // Name pills, but no notifications: someone asking for `!scores`
             // should not ping everyone on the board.
             Some(outgoing::command_reply(reply, &names))
         }
-        Err(e) if e.is::<mxbot_common::admin::NotAdmin>() => Some(outgoing::not_admin()),
         Ok(None) => None,
         Err(e) => {
             error!("Command error: {e}");
@@ -158,12 +162,12 @@ async fn main() -> Result<()> {
     bot.run().await
 }
 
-/// What the bot receives (the admin console runs in the pipeline): commands and `!a`–`!d`
-/// answers in the quiz room, an admin's commands in their direct chat, and 🇦–🇩 on the
+/// What the bot receives (the admin console runs in the pipeline): commands
+/// ([`commands::COMMANDS`]) and `!a`–`!d` answers in the quiz room, an admin's commands in their direct chat, and 🇦–🇩 on the
 /// active question. Taps on the active question the sync left out (a gap) are read back from
 /// the server; the evaluation still compares with the server's reactions (`reconcile_reactions`).
 fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
-    let (messages, reactions, tracked) = (ctx.clone(), ctx.clone(), ctx.clone());
+    let (on_commands, reactions, tracked) = (ctx.clone(), ctx.clone(), ctx.clone());
     bot.inbound()
         .rooms(Rooms::only([ctx.room_id.clone()]))
         .recover_reactions(move |room: OwnedRoomId| {
@@ -176,9 +180,10 @@ fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
                 active.iter().map(|quiz| quiz.event_id.clone()).collect()
             }
         })
-        .on_message(move |event: Event, said: Said| {
-            let ctx = messages.clone();
-            async move { on_message(&ctx, &event, &said).await }
+        .commands(commands::COMMANDS)
+        .on_command(move |event: Event, command: Command| {
+            let ctx = on_commands.clone();
+            async move { on_command(&ctx, &event, &command).await }
         })
         .on_reaction(move |event: Event, reaction: Reaction| {
             let ctx = reactions.clone();
@@ -186,46 +191,40 @@ fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
         })
 }
 
-async fn on_message(ctx: &BotContext, event: &Event, said: &Said) {
-    if !said.is_text() {
+/// A command of [`commands::COMMANDS`]: an answer to the open question (`!a`–`!d`, nothing
+/// after it), or a reply in the command's thread; an admin's in their direct chat privately.
+async fn on_command(ctx: &BotContext, event: &Event, command: &Command) {
+    let (name, rest) = match &command.call {
+        Call::Run { spec, rest, .. } => (spec.name, rest.as_str()),
+        Call::Refused(_) => ("", ""),
+        Call::Unknown(_) => return,
+    };
+    let reply = match (&command.call, name) {
+        (Call::Refused(_), _) => Some(outgoing::not_admin()),
+        // the quiz answer shorthand, in the quiz room
+        (_, "a" | "b" | "c" | "d") => {
+            if event.console || !rest.is_empty() {
+                return;
+            }
+            let choice_index = name.as_bytes()[0] - b'a';
+            let user = event.sender.as_str().to_owned();
+            let mut aq = ctx.active_quiz.lock().await;
+            if let Some(quiz) = aq.as_mut().filter(|q| q.is_choice(choice_index)) {
+                quiz.record_answer(user, choice_index, "text");
+            }
+            return;
+        }
+        _ => command_reply(ctx, &event.sender, name, rest).await,
+    };
+    let Some(reply) = reply else {
         return;
-    }
-    let body = said.raw_body().trim();
-    if !body.starts_with('!') {
-        return;
-    }
+    };
     if event.console {
         // Admin commands sent privately are answered privately.
-        if let Some(reply) = command_reply(ctx, &event.sender, body).await {
-            send::post(&event.room, &reply, &SendKey::fresh())
-                .await
-                .ok();
-        }
-        return;
-    }
-
-    // Quiz answer shorthand: !a / !b / !c / !d
-    let answer_index: Option<u8> = match body.to_lowercase().as_str() {
-        "!a" => Some(0),
-        "!b" => Some(1),
-        "!c" => Some(2),
-        "!d" => Some(3),
-        _ => None,
-    };
-    if let Some(choice_index) = answer_index {
-        let user = event.sender.as_str().to_owned();
-        let mut aq = ctx.active_quiz.lock().await;
-        if let Some(quiz) = aq.as_mut().filter(|q| q.is_choice(choice_index)) {
-            quiz.record_answer(user, choice_index, "text");
-        }
-        return;
-    }
-
-    // Regular commands.
-    if let (Some(reply), Some(ev)) = (
-        command_reply(ctx, &event.sender, body).await,
-        event.message_event(),
-    ) {
+        send::post(&event.room, &reply, &SendKey::fresh())
+            .await
+            .ok();
+    } else if let Some(ev) = event.message_event() {
         send::post(&event.room, &reply.answer_in_thread(&ev), &SendKey::fresh())
             .await
             .ok();
