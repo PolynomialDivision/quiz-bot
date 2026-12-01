@@ -99,6 +99,12 @@ impl<S: Start> Scheduler<S> {
         Self::build(ctx, client, start, None)
     }
 
+    /// [`Self::new`] reporting to `alive`, as [`run`] builds it.
+    #[cfg(test)]
+    pub(crate) fn reporting(ctx: BotContext, client: Client, start: S, alive: Alive) -> Self {
+        Self::build(ctx, client, start, Some(alive))
+    }
+
     fn build(ctx: BotContext, client: Client, start: S, alive: Option<Alive>) -> Self {
         let started = Arc::new(AtomicBool::new(false));
         let zone = ctx.zone;

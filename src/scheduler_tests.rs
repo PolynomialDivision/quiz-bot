@@ -318,3 +318,34 @@ async fn a_state_file_with_every_field_the_image_before_wrote_is_carried_on() {
     assert_eq!(saved["opentdb_token"], "token-before");
     assert_eq!(saved["created_at"], "2026-05-01T08:00:00Z");
 }
+
+/// With two quiz times (as deployed) the status file shows the earliest first reminder still to
+/// come, whichever of the two is listed last.
+#[tokio::test]
+async fn with_two_quiz_times_the_status_shows_the_earliest_to_come() {
+    for times in [r#"["12:00", "20:00"]"#, r#"["20:00", "12:00"]"#] {
+        let config = DEPLOYED.replace(r#"["12:00", "20:00"]"#, times);
+        let quiz = quiz_bot_with(&config).await;
+        let name = format!("quizzes under test: {times}");
+        let alive = mxbot_common::supervise::report(name.clone());
+        let mut scheduler = Scheduler::reporting(
+            quiz.ctx.clone(),
+            quiz.bot.client.clone(),
+            Started::default(),
+            alive,
+        );
+        let next_due = || {
+            mxbot_common::supervise::snapshot()
+                .into_iter()
+                .find(|task| task.name == name)
+                .and_then(|task| task.next_due)
+                .map(DateTime::<Utc>::from)
+        };
+        // first reminders five minutes before, Berlin in winter: 10:55 and 18:55 UTC
+        scheduler.round(utc("2026-12-01T09:00:00Z")).await;
+        assert_eq!(next_due(), Some(utc("2026-12-01T10:55:00Z")), "{times}");
+        scheduler.round(utc("2026-12-01T10:55:00Z")).await;
+        scheduler.round(utc("2026-12-01T11:00:00Z")).await;
+        assert_eq!(next_due(), Some(utc("2026-12-01T18:55:00Z")), "{times}");
+    }
+}
