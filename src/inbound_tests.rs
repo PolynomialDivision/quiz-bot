@@ -278,6 +278,57 @@ async fn what_the_bot_answers_and_what_not() {
 }
 
 #[tokio::test]
+async fn from_the_admins_chat_only_their_commands_count() {
+    let quiz = quiz_bot().await;
+    let admin = from(ADMIN_DM, ADMIN);
+    quiz.deliver(
+        ADMIN_DM,
+        vec![
+            // a tap on the open question and text without `!`: no answer, nothing said
+            admin
+                .reaction(event_id!("$q"), "🇦")
+                .event_id(event_id!("$dm-tap"))
+                .into_raw_sync(),
+            admin
+                .text_msg("b")
+                .event_id(event_id!("$dm-text"))
+                .into_raw_sync(),
+            admin
+                .text_msg("* !b")
+                .edit(
+                    event_id!("$dm-text"),
+                    RoomMessageEventContentWithoutRelation::text_plain("!b"),
+                )
+                .event_id(event_id!("$dm-edit"))
+                .into_raw_sync(),
+            // their commands are answered there
+            admin
+                .text_msg("!scores")
+                .event_id(event_id!("$dm-scores"))
+                .into_raw_sync(),
+        ],
+    )
+    .await;
+    assert_eq!(quiz.answers().await, []);
+    assert_eq!(
+        quiz.sent().await,
+        [line(ADMIN_DM, "🤷 No scores yet.", "-")]
+    );
+    let before = quiz.server.sent().await.len();
+    quiz.deliver(
+        ADMIN_DM,
+        vec![admin
+            .text_msg("!admin status")
+            .event_id(event_id!("$dm-console"))
+            .into_raw_sync()],
+    )
+    .await;
+    let console: Vec<_> = quiz.server.sent().await.split_off(before);
+    assert_eq!(console.len(), 1);
+    assert!(console[0].first_line().starts_with("🤖"), "{console:?}");
+}
+
+#[tokio::test]
 async fn answers_count_on_the_open_question_in_the_quiz_room() {
     let quiz = quiz_bot().await;
     let own = quiz.bot.user_id.to_string();
