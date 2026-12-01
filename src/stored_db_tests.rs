@@ -713,7 +713,8 @@ async fn a_database_no_image_brought_up_to_date_is_refused_as_it_was_until_the_i
     let error = format!("{:#}", db::open(&path).await.err().unwrap());
     assert!(error.starts_with("Applying migration 1"), "{error}");
     assert_eq!(schema(&path), before);
-    assert!(applied_migrations(&path).is_empty());
+    // refused before any migration: not even the migrations' own table stays behind
+    assert!(!migrations_table(&path));
 
     // the image before brings it up to date (as it left databases from May), then this one
     // opens it
@@ -723,4 +724,16 @@ async fn a_database_no_image_brought_up_to_date_is_refused_as_it_was_until_the_i
     assert_eq!(schema(&path), schema(&brought_up));
     let db = db::open(&path).await.unwrap();
     assert_eq!(db.round_count().await.unwrap(), 0);
+}
+
+/// Whether the database has the migrations' own table.
+fn migrations_table(path: &Path) -> bool {
+    Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'schema_migrations')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
 }
