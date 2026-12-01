@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use mxbot_common::{
-    dispatch::{Call, Command, Event, InboundBuilder, Origin, Reaction, Rooms},
+    dispatch::{Call, Command, Event, InboundBuilder, Lanes, Origin, Reaction, Rooms},
     format::Message,
     matrix_sdk::{
         ruma::{OwnedRoomId, OwnedUserId},
@@ -183,6 +183,11 @@ fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
     let (on_commands, reactions, tracked) = (ctx.clone(), ctx.clone(), ctx.clone());
     bot.inbound()
         .rooms(Rooms::only([ctx.room_id.clone()]))
+        // a player's events in order; players do not wait for each other's answers from the
+        // homeserver (a slow reply to one player's command, an admin's `!prefetch`)
+        .lanes(Lanes::by(|event| {
+            format!("{} {}", event.room.room_id(), event.sender)
+        }))
         .recover_reactions(move |room: OwnedRoomId| {
             let ctx = tracked.clone();
             async move {

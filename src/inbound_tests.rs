@@ -885,3 +885,55 @@ async fn answers_stay_as_they_are_when_the_reactions_cannot_all_be_read() {
     assert_eq!(answers.len(), 1);
     assert_eq!(answers[CAROL].choice, 2);
 }
+
+/// One player's command whose answer the server takes its time with does not hold up another's
+/// answer to the open question: each player has a lane of their own (in order within it).
+#[tokio::test]
+async fn an_answer_does_not_wait_for_another_players_slow_command() {
+    use mxbot_common::testing::wiremock::{matchers, Mock, ResponseTemplate};
+    let quiz = quiz_bot().await;
+    Mock::given(matchers::method("PUT"))
+        .and(matchers::path_regex(r"/send/m\.room\.message/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"event_id": "$help-answer"}))
+                .set_delay(std::time::Duration::from_millis(1500)),
+        )
+        .with_priority(1)
+        .mount(quiz.server.server().server())
+        .await;
+    let started = tokio::time::Instant::now();
+    let sync = quiz.deliver(
+        QUIZ,
+        vec![
+            from(QUIZ, BOB)
+                .text_msg("!help")
+                .event_id(event_id!("$bob-help"))
+                .into_raw_sync(),
+            from(QUIZ, ALICE)
+                .reaction(event_id!("$q"), "🇧")
+                .event_id(event_id!("$alice-tap"))
+                .into_raw_sync(),
+        ],
+    );
+    let counted = async {
+        loop {
+            let counted = {
+                let active = quiz.ctx.active_quiz.lock().await;
+                active
+                    .as_ref()
+                    .is_some_and(|q| q.answers.contains_key(ALICE))
+            };
+            if counted || started.elapsed() > std::time::Duration::from_secs(5) {
+                return started.elapsed();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    let ((), took) = tokio::join!(sync, counted);
+    assert!(
+        took < std::time::Duration::from_millis(1000),
+        "Alice's answer waited for Bob's command: {took:?}"
+    );
+    assert_eq!(quiz.answers().await, [(ALICE.to_owned(), 1, "reaction")]);
+}
