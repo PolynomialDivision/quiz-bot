@@ -183,6 +183,8 @@ fn inbound(bot: &Bot, ctx: &BotContext) -> InboundBuilder {
     let (on_commands, reactions, tracked) = (ctx.clone(), ctx.clone(), ctx.clone());
     bot.inbound()
         .rooms(Rooms::only([ctx.room_id.clone()]))
+        // from an admin's direct chat only their commands: a tap there answers nothing
+        .console_commands_only()
         // a player's events in order; players do not wait for each other's answers from the
         // homeserver (a slow reply to one player's command, an admin's `!prefetch`)
         .lanes(Lanes::by(|event| {
@@ -250,10 +252,6 @@ async fn on_command(ctx: &BotContext, event: &Event, command: &Command) {
 }
 
 async fn on_reaction(ctx: &BotContext, event: &Event, reaction: &Reaction) {
-    // An admin's tap in their direct chat answers nothing.
-    if event.console {
-        return;
-    }
     let key = reaction.key.as_str();
     let choice_index = match key {
         "🇦" => 0u8,
