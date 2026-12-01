@@ -858,6 +858,8 @@ async fn the_reactions_on_a_question_remove_correct_and_add_answers() {
 #[tokio::test]
 async fn answers_stay_as_they_are_when_the_reactions_cannot_all_be_read() {
     use mxbot_common::testing::wiremock::{matchers, Mock, ResponseTemplate};
+    // page 2 fails every try: the pauses between them a millisecond, not 1, 2 and 4 s
+    mxbot_common::testing::quick_retries();
     let quiz = quiz_bot().await;
     Mock::given(matchers::method("GET"))
         .and(matchers::path_regex(r"/relations/"))
