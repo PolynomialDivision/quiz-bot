@@ -263,3 +263,56 @@ async fn a_one_time_quiz_whose_first_reminder_falls_in_the_spring_gap_starts_at_
     scheduler.round(utc("2027-03-28T01:01:00Z")).await;
     assert_eq!(started.games(), ["once"]);
 }
+
+/// `state.json` as the image before this one leaves it, every field set (written by its
+/// `State::save`): a question waiting in the cache, the OpenTDB token, today's noon quiz
+/// started, a one-time quiz at 15:00 today.
+fn every_field() -> Value {
+    json!({
+        "cached_questions": [{
+            "category": "Science: Computers",
+            "difficulty": "easy",
+            "question": "What does CPU stand for?",
+            "correct_answer": "Central Processing Unit",
+            "incorrect_answers": ["Computer Personal Unit", "Central Process Unit", "Central Processor Unit"]
+        }],
+        "opentdb_token": "token-before",
+        "created_at": "2026-05-01T08:00:00Z",
+        "last_quiz_dates": {"12:00": "2026-12-01", "20:00": "2026-11-30"},
+        "scheduled_once": [{"quiz_time": "15:00", "date": "2026-12-01"}]
+    })
+}
+
+#[tokio::test]
+async fn a_state_file_with_every_field_the_image_before_wrote_is_carried_on() {
+    let before = every_field();
+    // every field is one the image before knows
+    let parsed: State = serde_json::from_value(before.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&parsed).unwrap(), before);
+
+    let quiz = with_state(before.clone()).await;
+    posted(&quiz, "2026-11").await;
+    let started = Started::default();
+    let mut scheduler = scheduler_of(&quiz, &started);
+    // noon's quiz ran already; the one-time quiz starts at 14:55 (its first reminder), once
+    scheduler.round(utc("2026-12-01T11:00:00Z")).await;
+    assert!(started.games().is_empty());
+    scheduler.round(utc("2026-12-01T13:55:00Z")).await;
+    assert_eq!(started.games(), ["once"]);
+    restart(&quiz).await;
+    let mut restarted = scheduler_of(&quiz, &started);
+    restarted.round(utc("2026-12-01T13:56:00Z")).await;
+    restarted.round(utc("2026-12-01T18:55:00Z")).await;
+    assert_eq!(started.games(), ["once", "slot 20:00"]);
+
+    // what was not used stays
+    let saved = file(&quiz);
+    assert_eq!(saved["scheduled_once"], json!([]));
+    assert_eq!(
+        saved["last_quiz_dates"],
+        json!({"12:00": "2026-12-01", "20:00": "2026-12-01"})
+    );
+    assert_eq!(saved["cached_questions"], before["cached_questions"]);
+    assert_eq!(saved["opentdb_token"], "token-before");
+    assert_eq!(saved["created_at"], "2026-05-01T08:00:00Z");
+}
