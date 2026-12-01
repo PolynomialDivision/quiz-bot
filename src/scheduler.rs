@@ -265,17 +265,24 @@ struct Fired(BotContext);
 
 impl Ledger for Fired {
     async fn is_done(&self, entry: &str, slot: &Slot) -> anyhow::Result<bool> {
-        let state = self.0.state.lock().await;
-        Ok(state.last_quiz_dates.get(entry) == Some(&slot.local.date()))
+        Ok(self
+            .0
+            .state
+            .read(|state| state.last_quiz_dates.get(entry) == Some(&slot.local.date())))
     }
 
     async fn mark_done(&self, entry: &str, slot: &Slot) -> anyhow::Result<()> {
-        let mut state = self.0.state.lock().await;
-        state
-            .last_quiz_dates
-            .insert(entry.to_owned(), slot.local.date());
         // As before: the round starts also when the file could not be written.
-        if let Err(e) = state.save(&self.0.state_path).await {
+        if let Err(e) = self
+            .0
+            .state
+            .change(|state| {
+                state
+                    .last_quiz_dates
+                    .insert(entry.to_owned(), slot.local.date());
+            })
+            .await
+        {
             error!("Failed to persist last_quiz_dates: {e}");
         }
         Ok(())
@@ -292,7 +299,7 @@ impl Book for OneTime {
     type Entry = ScheduledOnce;
 
     async fn entries(&self) -> Vec<ScheduledOnce> {
-        self.ctx.state.lock().await.scheduled_once.clone()
+        self.ctx.state.read(|state| state.scheduled_once.clone())
     }
 
     fn at(&self, entry: &ScheduledOnce) -> Option<DateTime<Utc>> {
@@ -304,9 +311,12 @@ impl Book for OneTime {
     }
 
     async fn take(&self, entry: &ScheduledOnce, _now: DateTime<Utc>) -> anyhow::Result<()> {
-        let mut state = self.ctx.state.lock().await;
-        state.scheduled_once.retain(|e| e != entry);
-        if let Err(e) = state.save(&self.ctx.state_path).await {
+        if let Err(e) = self
+            .ctx
+            .state
+            .change(|state| state.scheduled_once.retain(|e| e != entry))
+            .await
+        {
             error!("Failed to persist scheduled_once: {e}");
         }
         Ok(())

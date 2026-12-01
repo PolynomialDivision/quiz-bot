@@ -272,10 +272,10 @@ async fn cmd_triviaqa_admin(ctx: &BotContext, args: &[&str]) -> Result<Option<St
 // ── !prefetch ─────────────────────────────────────────────────────────────────
 
 async fn cmd_prefetch(ctx: &BotContext) -> Result<Option<Text>> {
-    let cached_before = ctx.state.lock().await.cached_questions.len();
+    let cached_before = ctx.state.read(|s| s.cached_questions.len());
     match fetcher::prefetch(ctx).await {
         Ok(n) => {
-            let total = ctx.state.lock().await.cached_questions.len();
+            let total = ctx.state.read(|s| s.cached_questions.len());
             Ok(Some(bot_text(format!(
                 "✅ Fetched {n} questions from OpenTDB.\n🗃️ Cache: {cached_before} → {total}."
             ))))
@@ -668,7 +668,7 @@ async fn cmd_schedulequiz(ctx: &BotContext, rest: &str) -> Result<Option<String>
 
     if time_arg.is_empty() {
         // Show pending one-time quizzes.
-        let entries = ctx.state.lock().await.scheduled_once.clone();
+        let entries = ctx.state.read(|s| s.scheduled_once.clone());
         if entries.is_empty() {
             return Ok(Some(
                 "No quizzes scheduled.\n\
@@ -716,19 +716,24 @@ async fn cmd_schedulequiz(ctx: &BotContext, rest: &str) -> Result<Option<String>
         date,
     };
 
-    {
-        let mut state = ctx.state.lock().await;
-        if state
-            .scheduled_once
-            .iter()
-            .any(|e| e.quiz_time == quiz_time && e.date == date)
-        {
-            return Ok(Some(format!(
-                "⚠️ A quiz at {quiz_time} on {date} is already scheduled."
-            )));
-        }
-        state.scheduled_once.push(entry);
-        state.save(&ctx.state_path).await?;
+    let added = ctx
+        .state
+        .change(|state| {
+            if state
+                .scheduled_once
+                .iter()
+                .any(|e| e.quiz_time == quiz_time && e.date == date)
+            {
+                return false;
+            }
+            state.scheduled_once.push(entry);
+            true
+        })
+        .await?;
+    if !added {
+        return Ok(Some(format!(
+            "⚠️ A quiz at {quiz_time} on {date} is already scheduled."
+        )));
     }
 
     let day_str = if date == local_now.date_naive() {
@@ -772,11 +777,14 @@ async fn cmd_cancelquiz(ctx: &BotContext, rest: &str) -> Result<Option<String>> 
 
     let quiz_time = format!("{qh:02}:{qm:02}");
 
-    let mut state = ctx.state.lock().await;
-    let before = state.scheduled_once.len();
-    state.scheduled_once.retain(|e| e.quiz_time != quiz_time);
-    let removed = before - state.scheduled_once.len();
-    state.save(&ctx.state_path).await?;
+    let removed = ctx
+        .state
+        .change(|state| {
+            let before = state.scheduled_once.len();
+            state.scheduled_once.retain(|e| e.quiz_time != quiz_time);
+            before - state.scheduled_once.len()
+        })
+        .await?;
 
     if removed == 0 {
         Ok(Some(format!("⚠️ No quiz scheduled for {quiz_time}.")))

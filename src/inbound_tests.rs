@@ -85,8 +85,12 @@ pub(crate) async fn quiz_bot_with(config: &str) -> Quiz {
     .await
     .unwrap();
     let ctx = BotContext {
-        state: Arc::new(Mutex::new(State::default())),
-        state_path: store.join("state.json"),
+        state: mxbot_common::persist::JsonFile::open(
+            store.join("state.json"),
+            mxbot_common::persist::IfDamaged::Fail,
+        )
+        .await
+        .unwrap(),
         config: Arc::new(config),
         admin_users: bot.admins().clone(),
         room_id: room(QUIZ).to_owned(),

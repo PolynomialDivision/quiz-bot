@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::{DateTime, Utc};
+use mxbot_common::persist::NotSaved;
 use rand::seq::SliceRandom;
 use rand::Rng;
 use serde::Deserialize;
@@ -402,11 +403,11 @@ where
 /// `token_url` is injectable so tests can point this at a local mock
 /// server; production call sites always pass the `TOKEN_URL` constant.
 async fn ensure_token(ctx: &BotContext, token_url: &str) -> anyhow::Result<String> {
-    if let Some(tok) = ctx.state.lock().await.opentdb_token.clone() {
+    if let Some(tok) = ctx.state.read(|s| s.opentdb_token.clone()) {
         return Ok(tok);
     }
     let _guard = TOKEN_OP_LOCK.lock().await;
-    if let Some(tok) = ctx.state.lock().await.opentdb_token.clone() {
+    if let Some(tok) = ctx.state.read(|s| s.opentdb_token.clone()) {
         debug!("OpenTDB token was obtained by a concurrent caller while waiting");
         return Ok(tok);
     }
@@ -416,11 +417,9 @@ async fn ensure_token(ctx: &BotContext, token_url: &str) -> anyhow::Result<Strin
         anyhow::bail!("OpenTDB token request failed (code {})", resp.response_code);
     }
     let token = resp.token.unwrap_or_default();
-    {
-        let mut state = ctx.state.lock().await;
-        state.opentdb_token = Some(token.clone());
-        state.save(&ctx.state_path).await?;
-    }
+    ctx.state
+        .change(|state| state.opentdb_token = Some(token.clone()))
+        .await?;
     info!(token_fp = %token_fingerprint(&token), "Obtained new OpenTDB session token");
     Ok(token)
 }
@@ -451,10 +450,17 @@ async fn reset_token(token: &str, token_url: &str) -> anyhow::Result<()> {
 /// Used when OpenTDB reports the token invalid/expired (`response_code = 3`).
 async fn clear_token_if_matches(ctx: &BotContext, token: &str) -> anyhow::Result<()> {
     let _guard = TOKEN_OP_LOCK.lock().await;
-    let mut state = ctx.state.lock().await;
-    if state.opentdb_token.as_deref() == Some(token) {
-        state.opentdb_token = None;
-        state.save(&ctx.state_path).await?;
+    let cleared = ctx
+        .state
+        .change(|state| {
+            let matches = state.opentdb_token.as_deref() == Some(token);
+            if matches {
+                state.opentdb_token = None;
+            }
+            matches
+        })
+        .await?;
+    if cleared {
         info!(
             token_fp = %token_fingerprint(token),
             "Cleared invalid/expired OpenTDB session token"
@@ -544,10 +550,13 @@ pub async fn prefetch(ctx: &BotContext) -> anyhow::Result<usize> {
                     warn!("OpenTDB category {category}: response contained no usable questions");
                     continue;
                 }
-                let mut state = ctx.state.lock().await;
-                state.cached_questions.extend(questions);
-                state.save(&ctx.state_path).await?;
-                let total = state.cached_questions.len();
+                let total = ctx
+                    .state
+                    .change(|state| {
+                        state.cached_questions.extend(questions);
+                        state.cached_questions.len()
+                    })
+                    .await?;
                 info!(
                     "Prefetched {n} questions from OpenTDB category {category} ({total} in cache)"
                 );
@@ -985,7 +994,7 @@ async fn next_question_avoiding(
     preferred_avoid_groups: &HashSet<String>,
     previous_group: Option<&str>,
 ) -> anyhow::Result<FetchedQuestion> {
-    let is_empty = ctx.state.lock().await.cached_questions.is_empty();
+    let is_empty = ctx.state.read(|s| s.cached_questions.is_empty());
     if is_empty {
         prefetch(ctx).await?;
     }
@@ -1056,9 +1065,13 @@ async fn cached_question_excluding(
     ctx: &BotContext,
     excluded_groups: &HashSet<String>,
 ) -> Option<FetchedQuestion> {
-    let cache_len = ctx.state.lock().await.cached_questions.len();
+    let cache_len = ctx.state.read(|s| s.cached_questions.len());
     for _ in 0..cache_len {
-        let q = ctx.state.lock().await.cached_questions.pop_front()?;
+        let q = ctx
+            .state
+            .change(|s| s.cached_questions.pop_front())
+            .await
+            .unwrap_or_else(NotSaved::logged)?;
         let group = normalise(&category_group_label(&q.category));
         if !question_is_valid(&q) {
             warn!("Discarding malformed question already present in cache");
@@ -1067,7 +1080,10 @@ async fn cached_question_excluding(
         if excluded_groups.contains(&group)
             || !category_is_active(&q.category, &ctx.config.trivia.excluded_categories)
         {
-            ctx.state.lock().await.cached_questions.push_back(q);
+            ctx.state
+                .change(|s| s.cached_questions.push_back(q))
+                .await
+                .unwrap_or_else(NotSaved::logged);
             continue;
         }
         let recently_asked = ctx
@@ -1112,7 +1128,7 @@ pub async fn next_question(
     for attempt in 0..=MAX_SKIP {
         // Ensure the cache has at least one item.
         {
-            let is_empty = ctx.state.lock().await.cached_questions.is_empty();
+            let is_empty = ctx.state.read(|s| s.cached_questions.is_empty());
             if is_empty {
                 prefetch(ctx).await?;
             }
@@ -1120,10 +1136,9 @@ pub async fn next_question(
 
         let q = ctx
             .state
-            .lock()
+            .change(|s| s.cached_questions.pop_front())
             .await
-            .cached_questions
-            .pop_front()
+            .unwrap_or_else(NotSaved::logged)
             .ok_or_else(|| anyhow::anyhow!("OpenTDB returned no questions"))?;
 
         if !question_is_valid(&q) {
@@ -1143,7 +1158,7 @@ pub async fn next_question(
 
         // Trigger a background refill when the cache is getting low.
         {
-            let remaining = ctx.state.lock().await.cached_questions.len();
+            let remaining = ctx.state.read(|s| s.cached_questions.len());
             if remaining < 3 {
                 let ctx2 = ctx.clone();
                 tokio::spawn(async move {
@@ -1357,6 +1372,7 @@ mod token_tests {
     use std::{collections::HashSet, path::Path, sync::Arc};
 
     use mxbot_common::matrix_sdk::{self, ruma::RoomId};
+    use mxbot_common::persist::{IfDamaged, JsonFile};
     use tokio::sync::Mutex as TokioMutex;
     use wiremock::{
         matchers::{method, path, query_param},
@@ -1364,7 +1380,7 @@ mod token_tests {
     };
 
     use super::*;
-    use crate::{config::Config, state::State, BotContext};
+    use crate::{config::Config, BotContext};
 
     const TEST_CONFIG_TOML: &str = r#"
         [matrix]
@@ -1396,8 +1412,7 @@ mod token_tests {
         .unwrap();
 
         BotContext {
-            state: Arc::new(TokioMutex::new(State::default())),
-            state_path,
+            state: JsonFile::open(state_path, IfDamaged::Fail).await.unwrap(),
             config: Arc::new(config),
             admin_users: HashSet::new(),
             room_id: <&RoomId>::try_from("!room:example.org").unwrap().to_owned(),
@@ -1474,7 +1489,7 @@ mod token_tests {
             // Fresh BotContext loading state from the same file, as happens
             // on a real restart.
             let mut ctx = test_ctx(state_path.clone()).await;
-            ctx.state = Arc::new(TokioMutex::new(State::load(&state_path).await.unwrap()));
+            ctx.state = JsonFile::open(&state_path, IfDamaged::Fail).await.unwrap();
             let token = ensure_token(&ctx, &base).await.unwrap();
             assert_eq!(token, "tok-persisted");
         }
@@ -1519,7 +1534,7 @@ mod token_tests {
         // "request new token" call).
         reset_token(&token, &base).await.unwrap();
 
-        let token_after_reset = ctx.state.lock().await.opentdb_token.clone();
+        let token_after_reset = ctx.state.read(|s| s.opentdb_token.clone());
         assert_eq!(
             token_after_reset.as_deref(),
             Some("tok-xyz"),
@@ -1535,11 +1550,14 @@ mod token_tests {
     #[tokio::test]
     async fn clear_token_if_matches_removes_a_stale_token() {
         let ctx = test_ctx(temp_state_path("invalid")).await;
-        ctx.state.lock().await.opentdb_token = Some("stale-token".to_owned());
+        ctx.state
+            .change(|s| s.opentdb_token = Some("stale-token".to_owned()))
+            .await
+            .unwrap();
 
         clear_token_if_matches(&ctx, "stale-token").await.unwrap();
 
-        assert_eq!(ctx.state.lock().await.opentdb_token, None);
+        assert_eq!(ctx.state.read(|s| s.opentdb_token.clone()), None);
     }
 
     #[tokio::test]
@@ -1548,12 +1566,15 @@ mod token_tests {
         // meanwhile request B already replaced the cache with "new-token".
         // A's cleanup must not clobber B's fresh token.
         let ctx = test_ctx(temp_state_path("invalid-race")).await;
-        ctx.state.lock().await.opentdb_token = Some("new-token".to_owned());
+        ctx.state
+            .change(|s| s.opentdb_token = Some("new-token".to_owned()))
+            .await
+            .unwrap();
 
         clear_token_if_matches(&ctx, "old-token").await.unwrap();
 
         assert_eq!(
-            ctx.state.lock().await.opentdb_token.as_deref(),
+            ctx.state.read(|s| s.opentdb_token.clone()).as_deref(),
             Some("new-token")
         );
     }
@@ -1628,7 +1649,7 @@ mod token_tests {
         assert!(format!("{err:#}").contains("code 2"), "error was: {err:#}");
         // A failed token request must not poison the cache. A later
         // retry should still be possible.
-        assert_eq!(ctx.state.lock().await.opentdb_token, None);
+        assert_eq!(ctx.state.read(|s| s.opentdb_token.clone()), None);
     }
 
     #[tokio::test(start_paused = true)]

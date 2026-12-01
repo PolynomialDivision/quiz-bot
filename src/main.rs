@@ -1,4 +1,7 @@
-use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
+// for the tests (`use super::*`)
+#[cfg(test)]
+use std::path::PathBuf;
 
 use anyhow::Result;
 use mxbot_common::{
@@ -8,6 +11,7 @@ use mxbot_common::{
         ruma::{OwnedRoomId, OwnedUserId},
         Client,
     },
+    persist::{IfDamaged, JsonFile},
     send::{self, SendKey},
     settings::Settings,
     supervise::supervise_ticking,
@@ -43,8 +47,8 @@ use state::State;
 
 #[derive(Clone)]
 pub struct BotContext {
-    pub state: Arc<Mutex<State>>,
-    pub state_path: PathBuf,
+    /// `store/state.json`; a file that does not parse stops the start.
+    pub state: JsonFile<State>,
     pub config: Arc<Config>,
     pub admin_users: HashSet<OwnedUserId>,
     pub room_id: OwnedRoomId,
@@ -103,13 +107,14 @@ async fn main() -> Result<()> {
     let db = Arc::new(db);
 
     // ── State (operational, non-analytics data) ───────────────────────────────
-    let state_path = store_path.join("state.json");
-    let mut st = State::load(&state_path).await?;
-    if st.created_at.is_none() {
-        st.created_at = Some(chrono::Utc::now());
-        st.save(&state_path).await?;
-    }
-    let state = Arc::new(Mutex::new(st));
+    let state: JsonFile<State> =
+        JsonFile::open(store_path.join("state.json"), IfDamaged::Fail).await?;
+    let now = chrono::Utc::now();
+    state
+        .change(|st| {
+            st.created_at.get_or_insert(now);
+        })
+        .await?;
 
     let room_id =
         mxbot_common::rooms::parse_room_id("[schedule] room_id", &config.schedule.room_id)?;
@@ -137,7 +142,6 @@ async fn main() -> Result<()> {
 
     let ctx = BotContext {
         state,
-        state_path,
         config: Arc::clone(&config),
         admin_users: bot.admins().clone(),
         room_id: room_id.clone(),

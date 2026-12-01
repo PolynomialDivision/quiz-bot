@@ -1,10 +1,6 @@
-use anyhow::Result;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{HashMap, VecDeque},
-    path::Path,
-};
+use std::collections::{HashMap, VecDeque};
 
 /// A one-time quiz scheduled via `!schedulequiz`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -50,21 +46,10 @@ pub struct FetchedQuestion {
     pub incorrect_answers: Vec<String>,
 }
 
-// ── I/O ───────────────────────────────────────────────────────────────────────
-
-impl State {
-    pub async fn load(path: &Path) -> Result<Self> {
-        mxbot_common::persist::load_json_or_default(path).await
-    }
-
-    pub async fn save(&self, path: &Path) -> Result<()> {
-        mxbot_common::persist::save_json_atomic(path, self).await
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mxbot_common::persist::{IfDamaged, JsonFile};
 
     fn temp_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
@@ -85,10 +70,14 @@ mod tests {
             opentdb_token: Some("persisted-token".to_owned()),
             ..State::default()
         };
-        state.save(&path).await.unwrap();
+        let file: JsonFile<State> = JsonFile::open(&path, IfDamaged::Fail).await.unwrap();
+        file.change(|s| *s = state).await.unwrap();
 
-        let loaded = State::load(&path).await.unwrap();
-        assert_eq!(loaded.opentdb_token.as_deref(), Some("persisted-token"));
+        let loaded: JsonFile<State> = JsonFile::open(&path, IfDamaged::Fail).await.unwrap();
+        assert_eq!(
+            loaded.read(|s| s.opentdb_token.clone()).as_deref(),
+            Some("persisted-token")
+        );
 
         let _ = std::fs::remove_file(&path);
     }
@@ -96,7 +85,7 @@ mod tests {
     #[tokio::test]
     async fn missing_state_file_defaults_to_no_cached_token() {
         let path = temp_path("missing");
-        let loaded = State::load(&path).await.unwrap();
-        assert_eq!(loaded.opentdb_token, None);
+        let loaded: JsonFile<State> = JsonFile::open(&path, IfDamaged::Fail).await.unwrap();
+        assert_eq!(loaded.read(|s| s.opentdb_token.clone()), None);
     }
 }

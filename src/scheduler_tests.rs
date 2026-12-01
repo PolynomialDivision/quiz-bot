@@ -45,14 +45,14 @@ fn utc(s: &str) -> DateTime<Utc> {
 async fn with_state(file: Value) -> Quiz {
     let quiz = quiz_bot_with(DEPLOYED).await;
     std::fs::create_dir_all(&quiz.store).unwrap();
-    std::fs::write(&quiz.ctx.state_path, file.to_string()).unwrap();
+    std::fs::write(quiz.ctx.state.path(), file.to_string()).unwrap();
     restart(&quiz).await;
     quiz
 }
 
 /// A restart: the state as the file has it.
 async fn restart(quiz: &Quiz) {
-    *quiz.ctx.state.lock().await = State::load(&quiz.ctx.state_path).await.unwrap();
+    quiz.ctx.state.reload().await.unwrap();
 }
 
 fn scheduler_of(quiz: &Quiz, started: &Started) -> Scheduler<Started> {
@@ -61,7 +61,7 @@ fn scheduler_of(quiz: &Quiz, started: &Started) -> Scheduler<Started> {
 
 /// The state file as JSON.
 fn file(quiz: &Quiz) -> Value {
-    serde_json::from_str(&std::fs::read_to_string(&quiz.ctx.state_path).unwrap()).unwrap()
+    serde_json::from_str(&std::fs::read_to_string(quiz.ctx.state.path()).unwrap()).unwrap()
 }
 
 /// The monthly leaderboards the bot posted: their first lines.
@@ -147,7 +147,9 @@ async fn a_quiz_missed_while_down_starts_within_five_minutes_and_not_later() {
     late.round(utc("2026-12-01T12:00:00Z")).await;
     assert!(started.games().is_empty());
     assert_eq!(
-        quiz.ctx.state.lock().await.last_quiz_dates["12:00"].to_string(),
+        quiz.ctx
+            .state
+            .read(|s| s.last_quiz_dates["12:00"].to_string()),
         "2026-11-30"
     );
 }
@@ -161,7 +163,7 @@ async fn a_quiz_due_while_one_runs_waits_and_starts_once_it_ended() {
     let mut scheduler = scheduler_of(&quiz, &started);
     scheduler.round(utc("2026-12-01T10:55:00Z")).await;
     assert!(started.games().is_empty());
-    assert!(quiz.ctx.state.lock().await.last_quiz_dates.is_empty());
+    assert!(quiz.ctx.state.read(|s| s.last_quiz_dates.is_empty()));
     drop(running);
     scheduler.round(utc("2026-12-01T10:57:00Z")).await;
     assert_eq!(started.games(), ["slot 12:00"]);

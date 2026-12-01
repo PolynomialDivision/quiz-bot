@@ -127,7 +127,7 @@ mod tests {
     use tokio::sync::Mutex;
 
     use super::*;
-    use crate::{config::Config, db, state::State};
+    use crate::{config::Config, db};
 
     const CONFIG: &str = r#"
         [matrix]
@@ -177,8 +177,12 @@ mod tests {
         .await
         .unwrap();
         let ctx = BotContext {
-            state: Arc::new(Mutex::new(State::default())),
-            state_path: dir.join("state.json"),
+            state: mxbot_common::persist::JsonFile::open(
+                dir.join("state.json"),
+                mxbot_common::persist::IfDamaged::Fail,
+            )
+            .await
+            .unwrap(),
             config: Arc::new(config),
             admin_users: HashSet::new(),
             room_id: room_id!("!room:example.org").to_owned(),
