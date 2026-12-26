@@ -50,6 +50,33 @@ fn room(id: &str) -> &RoomId {
     <&RoomId>::try_from(id).unwrap()
 }
 
+/// A cache full of questions that cannot be asked (malformed here; the same way goes one of
+/// a category excluded since it was cached): the picker says so, it panicked before.
+#[tokio::test]
+async fn a_cache_of_questions_that_cannot_be_asked_is_an_error_not_a_panic() {
+    let quiz = quiz_bot().await;
+    let malformed = crate::state::FetchedQuestion {
+        category: String::new(),
+        difficulty: "easy".to_owned(),
+        question: "?".to_owned(),
+        correct_answer: "a".to_owned(),
+        incorrect_answers: vec![],
+    };
+    quiz.ctx
+        .state
+        .change(|state| state.cached_questions = std::iter::repeat_n(malformed, 31).collect())
+        .await
+        .unwrap();
+    let error = crate::fetcher::next_question(&quiz.ctx, crate::config::QuestionSource::Opentdb)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("31 cached questions"), "{error}");
+    assert!(quiz
+        .ctx
+        .state
+        .read(|state| state.cached_questions.is_empty()));
+}
+
 /// The bot in the quiz room, another room and an admin's direct chat, a question `$q` open
 /// with four answers, receiving as `main` does.
 async fn quiz_bot() -> Quiz {

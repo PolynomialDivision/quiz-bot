@@ -1210,7 +1210,16 @@ pub async fn next_question(
         );
     }
 
-    unreachable!()
+    // Every try is used up, the last one on a question that was discarded (malformed, or of
+    // a category excluded since it was cached): the best duplicate seen, if any. This line
+    // was an `unreachable!()`, and a panic that ended the round's task without a word.
+    match best_duplicate {
+        Some((chosen, _)) => Ok(chosen),
+        None => anyhow::bail!(
+            "none of the {} cached questions tried can be asked",
+            MAX_SKIP + 1
+        ),
+    }
 }
 
 #[cfg(test)]
